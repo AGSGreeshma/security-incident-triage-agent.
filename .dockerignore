@@ -1,0 +1,14 @@
+.venv/
+.git/
+.github/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+node_modules/
+.next/
+.env
+.env.local
+docs/
+tests/
+*.log

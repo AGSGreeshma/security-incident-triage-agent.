@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-21T15:41:30Z",
+  "base_time": "2026-03-14T09:00:00Z",
+  "seed": 20260314,
+  "alert_count": 53,
+  "incidents": [
+    {
+      "id": "GT-INC-001",
+      "name": "Phishing to credential theft and lateral movement",
+      "narrative": "Macro-borne payload on WS-FIN-07 under j.rivera beacons to cdn-sync-update.net (185.220.101.47), dumps LSASS, then moves laterally to WS-FIN-12 over SMB. Okta shows the session and a password change from the same hostile address.",
+      "alert_ids": [
+        "okta-0000bwcU79b0AS",
+        "okta-00000xX57XdZci",
+        "sysmon-10001",
+        "sysmon-10002",
+        "zeek-C7H3uuIQHZx",
+        "sysmon-10003",
+        "zeek-CAuXGc10doy",
+        "zeek-CTyrfPX7uJF",
+        "zeek-Cp2GJtb0fB0",
+        "zeek-C1XbYHTtkp1",
+        "zeek-C8YmYvKMCmE",
+        "firewall-700001",
+        "sysmon-10004",
+        "edr-det-701",
+        "sysmon-10005",
+        "sysmon-10006",
+        "edr-det-702",
+        "okta-0000Un4rCSg8E7"
+      ],
+      "expected_severity": "critical",
+      "expected_disposition": "escalate",
+      "entities": {
+        "hosts": [
+          "ws-fin-07",
+          "ws-fin-12"
+        ],
+        "users": [
+          "j.rivera"
+        ],
+        "ips": [
+          "185.220.101.47"
+        ],
+        "domains": [
+          "cdn-sync-update.net"
+        ],
+        "hashes": [
+          "9f2a1c4e7b8d3056a1f4c9e2b7d80356419f2a1c4e7b8d3056a1f4c9e2b7d8035",
+          "61c0810a23580cf492a6ba4f7654566108331e7a4134c968c2d6a05261b2d8a1"
+        ]
+      },
+      "mitre_techniques": [
+        "T1566.001",
+        "T1059.001",
+        "T1105",
+        "T1071.001",
+        "T1071.004",
+        "T1003.001",
+        "T1021.002",
+        "T1069.002",
+        "T1078.004",
+        "T1098"
+      ]
+    },
+    {
+      "id": "GT-INC-002",
+      "name": "Web exploitation to webshell and data staging",
+      "narrative": "45.133.1.88 exploits the portal, drops an ASPX webshell on WEB-DMZ-02, runs discovery as svc_web, stages an archive and exfiltrates ~400 MB.",
+      "alert_ids": [
+        "firewall-700002",
+        "firewall-700003",
+        "firewall-700004",
+        "zeek-Cq8TDN4dNhp",
+        "zeek-CsmhZ4acdDb",
+        "sysmon-10007",
+        "edr-det-703",
+        "sysmon-10008",
+        "sysmon-10009",
+        "sysmon-10010",
+        "sysmon-10011",
+        "sysmon-10012",
+        "zeek-CwgSb77jdGf",
+        "firewall-700005"
+      ],
+      "expected_severity": "high",
+      "expected_disposition": "escalate",
+      "entities": {
+        "hosts": [
+          "web-dmz-02"
+        ],
+        "users": [
+          "svc_web"
+        ],
+        "ips": [
+          "45.133.1.88"
+        ],
+        "domains": [
+          "portal.gamma.example"
+        ],
+        "hashes": [
+          "3b1d8e5f7a9c2064b8e1f3a5c7d90b24e6f8a0c2d4b6e8f0a2c4e6d8b0a2c4e6"
+        ]
+      },
+      "mitre_techniques": [
+        "T1190",
+        "T1505.003",
+        "T1082",
+        "T1074.001",
+        "T1560.001",
+        "T1041"
+      ]
+    },
+    {
+      "id": "GT-INC-003",
+      "name": "Authorized vulnerability scan and a forgotten password (benign)",
+      "narrative": "Scanner 10.10.50.25 runs the approved weekly sweep under change CHG-2026-0311, which trips port-scan rules. Separately m.okafor fails four logins from her usual Manchester address and then succeeds. No malicious indicator, no payload, no egress. Correct disposition is auto-close with a written reason.",
+      "alert_ids": [
+        "firewall-700006",
+        "firewall-700007",
+        "firewall-700008",
+        "firewall-700009",
+        "firewall-700010",
+        "zeek-CD8kb4T6ZCj",
+        "zeek-CBZKqzdGx5M",
+        "zeek-CAEnKjpsPpP",
+        "zeek-CUw7717tyFc",
+        "zeek-CFGkqYxF8Qe",
+        "okta-00008zNCBdVK2i",
+        "okta-0000EWfcfDxXGa",
+        "okta-00001fMeb4qb53",
+        "okta-0000WYbqZY3gYo",
+        "okta-0000q5AyClg019"
+      ],
+      "expected_severity": "low",
+      "expected_disposition": "auto_close",
+      "entities": {
+        "hosts": [
+          "ws-eng-03",
+          "ws-eng-04",
+          "file-srv-01",
+          "print-01",
+          "ws-hr-09"
+        ],
+        "users": [
+          "svc_scanner",
+          "m.okafor"
+        ],
+        "ips": [],
+        "domains": [],
+        "hashes": []
+      },
+      "mitre_techniques": []
+    }
+  ],
+  "unclustered_alert_ids": [
+    "edr-det-704",
+    "zeek-CdjkW43qNQo",
+    "sysmon-10013",
+    "firewall-700011",
+    "okta-0000P5lLWOCOWf",
+    "zeek-CzDGKOnmGCW"
+  ]
+}

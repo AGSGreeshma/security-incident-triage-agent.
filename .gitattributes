@@ -1,0 +1,17 @@
+# Default: let git normalize text in the repo, check out native on Windows.
+* text=auto
+
+# These are read by Linux containers. CRLF breaks the shebang ("bad
+# interpreter") and YAML block scalars, so pin them to LF regardless of host.
+*.sh            text eol=lf
+Dockerfile      text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+Makefile        text eol=lf
+
+# NDJSON is parsed line by line and hashed in tests; keep it byte-stable.
+*.ndjson        text eol=lf
+*.json          text eol=lf
+
+# Python stays LF for consistency across the team.
+*.py            text eol=lf

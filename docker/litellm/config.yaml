@@ -1,0 +1,49 @@
+# LiteLLM gateway - the single egress point for every model call.
+#
+# Application code only ever names a logical model ("triage-primary"). The
+# mapping to a provider lives here, so swapping or failing over a model is a
+# config change, not a code change, and every call is logged centrally.
+
+model_list:
+  - model_name: triage-primary
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      temperature: 0
+      max_tokens: 4096
+
+  - model_name: triage-fallback
+    litellm_params:
+      model: anthropic/claude-haiku-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      temperature: 0
+      max_tokens: 4096
+
+  # Cross-provider backstop. Leave OPENAI_API_KEY empty to disable it.
+  - model_name: triage-fallback-crossvendor
+    litellm_params:
+      model: openai/gpt-4.1
+      api_key: os.environ/OPENAI_API_KEY
+      temperature: 0
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+litellm_settings:
+  drop_params: true
+  # Gateway-level tracing. The application adds its own per-incident trace on
+  # top; this layer guarantees nothing reaches a provider untraced.
+  success_callback: ["langfuse"]
+  failure_callback: ["langfuse"]
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  timeout: 45
+  allowed_fails: 2
+  cooldown_time: 30
+  # Failure path 3 in plan.md: primary fails, the gateway reroutes and the
+  # trace shows which model actually answered.
+  fallbacks:
+    - triage-primary: ["triage-fallback"]
+    - triage-fallback: ["triage-fallback-crossvendor"]

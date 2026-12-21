@@ -1,0 +1,280 @@
+# Team Gamma - Security Incident Triage Agent
+#
+#   docker compose up -d                 full stack
+#   docker compose --profile ui up -d    plus OpenSearch Dashboards
+#
+# Service names are the in-network hostnames, so each container gets its
+# endpoints injected explicitly below. .env holds host-side defaults for
+# running replay.py and pytest from your own shell.
+
+name: triage
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ---------------------------------------------------------------- stream
+  redpanda:
+    image: redpandadata/redpanda:v24.3.5
+    container_name: triage-redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+    ports:
+      - "19092:19092"   # host -> broker (replay.py)
+      - "9644:9644"     # admin API
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    logging: *default-logging
+
+  # Creates the topic with explicit partitions instead of relying on
+  # auto-create, then exits.
+  redpanda-init:
+    image: redpandadata/redpanda:v24.3.5
+    container_name: triage-redpanda-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        rpk topic create alerts.raw -p 3 -r 1 --brokers redpanda:9092 || true
+        rpk topic create alerts.quarantine -p 1 -r 1 --brokers redpanda:9092 || true
+        rpk topic list --brokers redpanda:9092
+    restart: "no"
+    logging: *default-logging
+
+  redpanda-console:
+    image: redpandadata/console:v2.8.2
+    container_name: triage-redpanda-console
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "8080:8080"
+    logging: *default-logging
+
+  # ----------------------------------------------------------- alert store
+  opensearch:
+    image: opensearchproject/opensearch:2.18.0
+    container_name: triage-opensearch
+    environment:
+      discovery.type: single-node
+      bootstrap.memory_lock: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+      # Local demo only. Never do this anywhere real.
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS http://localhost:9200/_cluster/health | grep -qE '"status":"(green|yellow)"'
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    logging: *default-logging
+
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:2.18.0
+    container_name: triage-opensearch-dashboards
+    profiles: ["ui"]
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    environment:
+      OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    ports:
+      - "5601:5601"
+    logging: *default-logging
+
+  # -------------------------------------------------- relational + cache
+  postgres:
+    image: postgres:16-alpine
+    container_name: triage-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-triage}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-triage-local-dev}
+      POSTGRES_DB: ${POSTGRES_DB:-triage}
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-triage} -d ${POSTGRES_DB:-triage}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres/init-databases.sh:/docker-entrypoint-initdb.d/10-init-databases.sh:ro
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    container_name: triage-redis
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis-data:/data
+    logging: *default-logging
+
+  # ----------------------------------- object storage (audit mirror, M5)
+  minio:
+    image: quay.io/minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: triage-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin-change-me}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    volumes:
+      - minio-data:/data
+    logging: *default-logging
+
+  # Object lock requires versioning and must be set at bucket creation, so
+  # the audit mirror cannot be made immutable retroactively.
+  minio-init:
+    image: quay.io/minio/mc:RELEASE.2024-11-05T11-29-45Z
+    container_name: triage-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
+        mc mb --with-lock --ignore-existing "local/$${AUDIT_BUCKET}"
+        mc retention set --default COMPLIANCE 365d "local/$${AUDIT_BUCKET}" || true
+        mc ls local
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin-change-me}
+      AUDIT_BUCKET: ${AUDIT_BUCKET:-triage-audit}
+    restart: "no"
+    logging: *default-logging
+
+  # ------------------------------------------------------------- AI gateway
+  # Every LLM call in this system goes through here. No application code
+  # imports a provider SDK, and no provider key is mounted anywhere else.
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: triage-litellm
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-local-dev-master-key-change-me}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-triage}:${POSTGRES_PASSWORD:-triage-local-dev}@postgres:5432/litellm
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      STORE_MODEL_IN_DB: "False"
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:4000/health/liveliness || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - ./docker/litellm/config.yaml:/app/config.yaml:ro
+    logging: *default-logging
+
+  # ---------------------------------------------------------- observability
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: triage-langfuse
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-triage}:${POSTGRES_PASSWORD:-triage-local-dev}@postgres:5432/langfuse
+      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-change-me-langfuse-nextauth}
+      SALT: ${LANGFUSE_SALT:-change-me-langfuse-salt}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+      AUTH_DISABLE_SIGNUP: "false"
+    ports:
+      - "3000:3000"
+    logging: *default-logging
+
+  # --------------------------------------------------------- ingest worker
+  ingest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: triage/ingest:0.1.0
+    container_name: triage-ingest
+    command: ["python", "-m", "triage.ingest"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    environment:
+      REDPANDA_BOOTSTRAP: redpanda:9092
+      ALERTS_TOPIC: ${ALERTS_TOPIC:-alerts.raw}
+      OPENSEARCH_URL: http://opensearch:9200
+      OPENSEARCH_ALERTS_INDEX: ${OPENSEARCH_ALERTS_INDEX:-alerts}
+      REDIS_URL: redis://redis:6379/0
+      LITELLM_BASE_URL: http://litellm:4000
+      LANGFUSE_HOST: http://langfuse:3000
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    restart: unless-stopped
+    logging: *default-logging
+
+volumes:
+  redpanda-data:
+  opensearch-data:
+  postgres-data:
+  redis-data:
+  minio-data:

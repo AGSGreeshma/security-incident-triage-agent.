@@ -1,0 +1,59 @@
+"""Runtime settings. Secrets come from the environment / .env only."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Defaults are HOST-side; docker-compose overrides them per service."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Stream
+    redpanda_bootstrap: str = "localhost:19092"
+    alerts_topic: str = "alerts.raw"
+    consumer_group: str = "triage-ingest"
+
+    # Alert store
+    opensearch_url: str = "http://localhost:9200"
+    opensearch_alerts_index: str = "alerts"
+
+    # Cache (milestone 2)
+    redis_url: str = "redis://localhost:6379/0"
+
+    # AI gateway - the ONLY way the app reaches a model (milestone 4)
+    litellm_base_url: str = "http://localhost:4000"
+    litellm_master_key: str = ""
+    triage_model: str = "triage-primary"
+    triage_model_fallback: str = "triage-fallback"
+
+    # Observability
+    langfuse_host: str = "http://localhost:3000"
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+
+    # Audit store (milestone 5)
+    database_url: str = "postgresql+psycopg://triage:triage-local-dev@localhost:5432/triage"
+    minio_endpoint: str = "http://localhost:9000"
+    minio_root_user: str = "minioadmin"
+    minio_root_password: str = ""
+    audit_bucket: str = "triage-audit"
+
+    # Behaviour
+    response_dry_run: bool = True
+    log_level: str = "INFO"
+    ingest_batch_size: int = 50
+    ingest_batch_timeout_ms: int = 1000
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
