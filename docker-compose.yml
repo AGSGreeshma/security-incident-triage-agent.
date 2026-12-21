@@ -154,9 +154,16 @@ services:
     logging: *default-logging
 
   # ----------------------------------- object storage (audit mirror, M5)
+  # Behind a profile: MinIO's images are no longer anonymously pullable from
+  # Docker Hub or quay.io (both now demand authentication), so leaving this in
+  # the default set would break "docker compose up" for the whole team. The
+  # audit mirror is a milestone 5 deliverable and the second item in the agreed
+  # cut order, so it is opt-in until milestone 5 picks a registry or a store:
+  #   docker compose --profile audit-mirror up -d
   minio:
     image: quay.io/minio/minio:RELEASE.2024-11-07T00-52-20Z
     container_name: triage-minio
+    profiles: ["audit-mirror"]
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
@@ -179,6 +186,7 @@ services:
   minio-init:
     image: quay.io/minio/mc:RELEASE.2024-11-05T11-29-45Z
     container_name: triage-minio-init
+    profiles: ["audit-mirror"]
     depends_on:
       minio:
         condition: service_healthy

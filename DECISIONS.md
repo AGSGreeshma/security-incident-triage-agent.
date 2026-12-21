@@ -145,6 +145,29 @@ machine, and it pairs with the async OpenSearch client. Redpanda speaks the
 Kafka protocol either way. `confluent-kafka` would be the choice at production
 throughput; at 53 alerts it buys nothing.
 
+### D12 — MinIO moved behind a compose profile
+
+**Chose:** `minio` and `minio-init` carry `profiles: ["audit-mirror"]`, so they
+are excluded from the default `docker compose up`.
+
+**Why:** MinIO's images cannot be pulled anonymously any more. Docker Hub has
+no `latest` for `minio/minio`, pinned `RELEASE.*` tags on quay.io return
+`401 Unauthorized`, and even quay's public tag-listing API now demands
+authentication; `bitnami/minio` is gone too. Left in the default set, one
+unpullable image aborted the entire `docker compose up` and took the other
+eight services down with it — which breaks the "one command brings up the
+stack" deliverable for everyone on the team.
+
+**Why not substitute:** `adobe/s3mock` and `seaweedfs` both pull fine, but the
+point of this service is S3 **object lock** — write-once storage that an
+attacker with database access cannot rewrite. A mock without real WORM
+semantics would look like the control is there when it is not, which is worse
+than not having it. Picking a real replacement is a milestone 5 decision.
+
+**Impact:** none on milestones 1–4; nothing before the audit log touches object
+storage. The mirror is the second item in the cut order agreed in the brief,
+after extra intel sources.
+
 ---
 
 ## Deferred, with a deadline
@@ -154,5 +177,5 @@ throughput; at 53 alerts it buys nothing.
 | Quarantined events routed to `alerts.quarantine` | m2 |
 | ATT&CK STIX bundle vendored for offline lookup | m2 |
 | Audit tables, hash chain, `/audit/verify` | m5 |
-| MinIO object-lock mirror actually written to | m5 (first cut if time is short) |
+| MinIO object-lock mirror actually written to | m5 — needs a registry login or another WORM store, see D12 |
 | Langfuse keys seeded automatically rather than by hand | m7 |

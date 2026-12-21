@@ -96,8 +96,9 @@ py -3.12 -m venv .venv
 ### Bring up the stack
 
 ```bash
-docker compose up -d                   # full stack
-docker compose --profile ui up -d      # plus OpenSearch Dashboards
+docker compose up -d                          # full stack
+docker compose --profile ui up -d             # plus OpenSearch Dashboards
+docker compose --profile audit-mirror up -d   # plus MinIO (see note below)
 docker compose ps
 ```
 
@@ -109,9 +110,16 @@ docker compose ps
 | OpenSearch Dashboards | http://localhost:5601 | `--profile ui` only |
 | Postgres | `localhost:5432` | audit log, Langfuse, LiteLLM |
 | Redis | `localhost:6379` | enrichment cache |
-| MinIO | http://localhost:9001 | audit mirror, object lock |
+| MinIO | http://localhost:9001 | audit mirror, object lock — `--profile audit-mirror` |
 | LiteLLM gateway | http://localhost:4000 | every model call |
 | Langfuse | http://localhost:3000 | traces, cost, latency |
+
+> **MinIO is opt-in.** MinIO's images are no longer anonymously pullable from
+> either Docker Hub or quay.io — both now return `401 Unauthorized` — so it sits
+> behind the `audit-mirror` profile to keep `docker compose up` working for the
+> whole team. The audit mirror is a milestone 5 deliverable and the second item
+> in the agreed cut order; milestone 5 picks a registry login or another
+> object-lock store. Nothing in milestones 1–4 touches it.
 
 Langfuse needs a one-time sign-up at http://localhost:3000 to mint a project
 key pair; put those in `.env` as `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`
