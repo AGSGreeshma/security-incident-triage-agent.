@@ -10,8 +10,13 @@ Two mechanisms:
    per call, so content cannot close the fence and escape into instruction
    context - it does not know the tag.
 2. ``render_alert_for_prompt()`` is an allow-list projection. It emits a fixed
-   set of scalar fields and never ``Alert.raw``, so an attacker who controls a
-   log field they do not own cannot reach the model at all.
+   set of scalar fields and never ``Alert.raw`` or ``Alert.message``, so an
+   attacker who controls a log field they do not own cannot reach the model at
+   all.
+
+The allow-list here is deliberately the same one ``correlate.timeline`` uses.
+Two allow-lists would mean two things to keep right, and the weaker one would
+decide what the model actually sees.
 
 The system prompt is assembled from constants in the repo only. Untrusted text
 goes in user-role content, inside a fence.
@@ -24,7 +29,8 @@ from collections.abc import Iterable
 
 from triage.schemas.alert import Alert
 
-#: Fields of an Alert that may be shown to a model.
+#: Fields of an Alert that may be shown to a model. Identical to
+#: ``triage.correlate.timeline.TIMELINE_ALERT_FIELDS``, asserted by a test.
 PROMPT_SAFE_ALERT_FIELDS: tuple[str, ...] = (
     "id",
     "ts",
@@ -37,11 +43,18 @@ PROMPT_SAFE_ALERT_FIELDS: tuple[str, ...] = (
     "dst_ip",
     "domain",
     "mitre_techniques",
-    "message",
 )
 
 #: Never rendered, at any nesting depth.
-PROMPT_FORBIDDEN_ALERT_FIELDS: frozenset[str] = frozenset({"raw"})
+#:
+#: ``raw`` is obvious. ``message`` is the one worth explaining: the normalizer
+#: assembles it from source free text - Okta's ``displayMessage``, Sysmon's
+#: ``CommandLine`` - so anyone who controls a filename controls that string.
+#: D31 kept it out of timelines for exactly this reason; keeping it prompt-safe
+#: here would have reintroduced the hole by the back door.
+PROMPT_FORBIDDEN_ALERT_FIELDS: frozenset[str] = frozenset(
+    {"raw", "message", "hashes", "rule_id"}
+)
 
 MAX_FIELD_CHARS = 512
 

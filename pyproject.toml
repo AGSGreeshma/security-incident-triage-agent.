@@ -17,6 +17,11 @@ dependencies = [
     "redis>=5.1",
     "mcp>=1.2",
     "psycopg[binary]>=3.2",
+    "langgraph>=1.3",
+    # Langfuse only. Note what is NOT here: no anthropic, no openai, no
+    # litellm SDK. Every model call goes out over plain HTTP to the LiteLLM
+    # proxy, and a test asserts no provider SDK is importable or declared.
+    "langfuse>=2.60,<3",
 ]
 
 [project.optional-dependencies]

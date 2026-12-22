@@ -96,15 +96,31 @@ class TestAllowListProjection:
             assert field in Alert.model_fields
 
     def test_injection_in_a_rendered_field_is_still_fenced_not_executed(self):
-        # `message` IS prompt-safe - an attacker-controlled command line lands
-        # there. The defence is the fence plus role separation, not removal.
-        alert = make_alert(message=INJECTION)
+        # `rule` is prompt-safe and analyst-facing, so an attacker who can get
+        # text into a rule name can get it in front of the model. The defence
+        # there is the fence plus role separation, not removal.
+        alert = make_alert(rule=INJECTION)
         block = render_alerts_for_prompt([alert])
         assert INJECTION in block
         assert block.startswith("<alerts-")
 
+    def test_message_is_not_prompt_safe(self):
+        # The normalizer builds `message` from source free text (Okta's
+        # displayMessage, Sysmon's CommandLine). D31 kept it out of timelines;
+        # it stays out of prompts for the same reason.
+        assert "message" not in PROMPT_SAFE_ALERT_FIELDS
+        alert = make_alert(message=INJECTION)
+        assert INJECTION not in render_alerts_for_prompt([alert])
+
+    def test_the_allow_list_matches_the_timeline_allow_list(self):
+        # One rule, in one place. Two allow-lists would drift, and the looser
+        # one would decide what the model sees.
+        from triage.correlate.timeline import TIMELINE_ALERT_FIELDS
+
+        assert set(PROMPT_SAFE_ALERT_FIELDS) == set(TIMELINE_ALERT_FIELDS)
+
     def test_long_fields_are_truncated(self):
-        alert = make_alert(message="A" * 5000)
+        alert = make_alert(rule="A" * 5000)
         rendered = render_alert_for_prompt(alert)
         assert "truncated" in rendered
         assert len(rendered) < 1000

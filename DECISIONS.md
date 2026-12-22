@@ -617,6 +617,254 @@ repo performs one yet.
 
 ---
 
+---
+
+## Milestone 4 — LangGraph triage
+
+### D37 - One allow-list for prompts, shared with the timeline
+
+**Found:** `untrusted.PROMPT_SAFE_ALERT_FIELDS` included `message`, which D31
+had deliberately excluded from timelines. Two allow-lists, disagreeing.
+
+**Chose:** drop `message` (and `hashes`, `rule_id`) from the prompt allow-list
+so it is identical to `TIMELINE_ALERT_FIELDS`, and assert the equality in a
+test.
+
+**Why:** the normalizer builds `message` out of source free text — Okta's
+`displayMessage`, Sysmon's `CommandLine`. Anyone who controls a filename
+controls that string. D31 kept it out of timelines for exactly that reason, so
+leaving it prompt-safe reintroduced the hole by the back door. Where two
+allow-lists disagree, the looser one decides what the model actually sees.
+
+**Cost:** `render_alert_for_prompt` is now less useful for debugging. It had no
+production callers — only tests — so nothing shipped depended on it.
+
+### D38 - The prompt builder cannot be handed an Alert
+
+**Chose:** `build_prompt(incident, bundles)` takes an `Incident` and
+`EnrichmentBundle`s. There is no overload that accepts an `Alert`.
+
+**Why:** the allow-list is enforced by the type, not by the author's memory.
+An `Alert` carries `raw`; a `TimelineEvent` does not. Making the unsafe thing
+unrepresentable beats checking for it at every call site, and a test asserts
+no parameter of `build_prompt` is annotated `Alert`.
+
+### D39 - One invented citation invalidates the whole verdict
+
+**Chose:** if any evidence ref does not exist in this run, the verdict is
+rejected entirely — not filtered down to the citations that did resolve.
+
+**Why:** a model that invented one reference has demonstrated that it invents
+references. The remaining citations have not earned more trust than that, and
+a verdict that *looks* evidenced is more dangerous than one that is visibly
+unsupported.
+
+**Softened in one place:** a ref that exists but carries the wrong `kind` tag
+is repaired rather than rejected. The evidence is real and only the label is
+wrong. Escalating a correct verdict over a cosmetic slip trains analysts to
+ignore escalations, which costs more than the slip.
+
+### D40 - A stale enrichment ref is not a citation
+
+**Chose:** the citation universe holds only `raw_ref` values returned by *this
+run's* enrichment calls. A ref from an earlier run fails validation.
+
+**Why:** the point of a citation is that an analyst can go and look. A ref
+whose evidence was not re-fetched this run may describe a verdict the source
+has since changed. Accepting it would make "cited" mean "once existed".
+
+**Cost:** re-triage cannot reuse a cached citation without re-enriching. The
+Redis cache makes that cheap, so the cost is a cache read, not an API call.
+
+### D41 - The enrichment penalty is subtracted, and takes the worst indicator
+
+**Chose:** `confidence = model_confidence - penalty`, where the penalty is the
+maximum across the incident's indicators (0.5 when every source is down).
+
+**Why subtraction:** multiplying lets high confidence survive the discount —
+0.95 × 0.75 is still 0.71, comfortably above the floor. Subtraction moves a
+confident verdict on half-missing intel to 0.70 and a fully blind one to 0.45,
+below the 0.60 line for any automated decision. The penalty has to be able to
+*change* the decision, not merely decorate it.
+
+**Why the worst, not the mean:** averaging lets nine clean indicators bury the
+one nobody could check — and the missing one may be the one that would have
+said "malicious".
+
+**Both numbers are stored.** The gap between `model_confidence` and
+`confidence` is the cost of degraded enrichment, and it should be legible
+rather than silently folded in.
+
+### D42 - "Nothing to check" is not "could not check"
+
+**Chose:** an incident with no enrichable indicators reports
+`enrichment_complete = True` and no penalty. An incident whose lookups failed
+reports `False`.
+
+**Why:** the benign cluster in the dataset is entirely internal — private IPs,
+internal hostnames, no public indicators at all. Penalising it for enrichment
+that was never applicable would mean it could never auto-close, which defeats
+the one case the auto-close path exists for. A lookup that was never needed
+and a lookup that failed are different facts, and conflating them makes the
+penalty meaningless in both directions.
+
+### D43 - The auto-close gate is enforced three times
+
+**Chose:** the routing table refuses it, `_reject_illegal_auto_close` refuses
+it at the repository write, and `CHECK` constraints in `0002_triage.sql`
+refuse it at the database.
+
+**Why:** the database constraint is the only one that cannot be bypassed —
+not by a bug in the router, not by a script writing SQL directly, not by a
+future milestone that forgets. The application-level checks exist because a
+constraint violation is an opaque error, and the in-memory repository the
+tests run against needs the same refusals to be worth testing against.
+
+This is the rule the brief marks as never cut. Three cheap guards on it is
+proportionate.
+
+### D44 - A gateway outage is not retried; a malformed answer is
+
+**Chose:** malformed JSON, a schema violation or an invented citation gets one
+retry with the validator's complaint fed back. `GatewayUnavailable` goes
+straight to `needs_human`.
+
+**Why:** the retry exists to give the model a second attempt at a task it
+mishandled. An endpoint that just refused the connection has not mishandled
+anything, and a second call to it is a slower failure, not a better answer.
+The gateway already failed over across its own chain before raising.
+
+**Also:** a 4xx is not failed over to the next logical model (except
+404/408/409/425/429). A malformed request or a missing credential will be just
+as malformed for the next model.
+
+### D45 - An escalated verdict keeps the severity the alerts carried
+
+**Chose:** when triage cannot produce a usable verdict, the recorded severity
+is `incident.max_severity` — the worst severity the alerts themselves carried
+— not `low` and not null.
+
+**Why:** a model outage must not make a critical incident look harmless in a
+queue. The decision is `needs_human` either way; the severity is what decides
+where in the queue a human sees it.
+
+### D46 - Tracing is additive, and proven so with a hostile client
+
+**Chose:** every method on `Tracer`, `Trace` and `Span` swallows its own
+exceptions. A test hands the tracer a client that raises on `trace`, `span`,
+`generation`, `update`, `score` and `flush`, and asserts the verdict is
+identical to an untraced run.
+
+**Why:** observability that can fail the thing it observes is a liability. A
+Langfuse outage during an incident is exactly when triage must keep working.
+
+**Found while testing this:** the failure path sent `usage={}` to Langfuse,
+which rejects a usage object that is neither `None` nor complete. The tracing
+layer swallowed the error as designed — so triage was unaffected — but the
+generation was dropped, and the dropped one was the gateway failure: the
+single event most worth seeing. Fixed by sending `None` instead of `{}`, with
+a test that mirrors the SDK's actual contract rather than accepting anything.
+
+### D47 - Cost and latency go in the fields Langfuse aggregates on
+
+**Chose:** pass `totalCost` inside the usage object and real `start_time` /
+`end_time` on the generation, as well as keeping them in metadata.
+
+**Why:** a cost that is only readable inside a metadata blob does not sum
+across a dashboard. The brief asks to record cost and latency per trace, which
+means the numbers have to be usable, not merely present. Verified against the
+live Langfuse API: a trace now reports `totalCost 0.015938` and `latency 3.07s`
+natively.
+
+### D48 - `--live` is a flag, never an environment default
+
+**Chose:** the CLI and the evals use the deterministic fake unless `--live` is
+passed explicitly.
+
+**Why:** a command that spends money should say so on the command line. An
+environment variable that silently switches a test run onto a paid provider is
+the kind of default that gets discovered in a billing statement.
+
+**Consequence:** CI needs no key and no network, and `make test` is offline by
+construction rather than by convention.
+
+### D49 - The eval's CI bar is the invariants, not severity agreement
+
+**Chose:** `passed` requires zero false positives, zero false negatives, zero
+uncited verdicts, and that every labelled incident was actually produced by
+correlation. Severity agreement is reported but not gated.
+
+**Why:** severity is a judgement. Pinning it at 100% would turn the eval into
+a change detector for the fake model's heuristics — it would fail on a model
+upgrade that was an improvement. The invariants are not judgements: an
+escalated benign incident and a closed intrusion are wrong under any reading.
+
+**What the live run showed:** 66.7% exact agreement, 100% within one rank —
+GT-INC-002 (labelled `high`) came back `critical`. An over-call by one rank,
+in the safe direction, on an incident involving confirmed data exfiltration.
+Not treated as a defect.
+
+### D50 - `all_ids()` means incident ids, and I had used it as alert membership
+
+**Found:** `Incident.all_ids()` returns the incident's own id plus the ids it
+absorbed. I used it as the alert-membership test in four places — indicator
+selection, the `load` node, the triage CLI and the eval matcher.
+
+**Symptom:** the eval matched nothing. Every labelled incident reported "NOT
+PRODUCED by correlation" while three multi-alert incidents sat there unmatched.
+Enrichment had been silently selecting zero indicators the whole time, which
+nothing caught because the prompt reads `incident.timeline`, not the alert
+list.
+
+**Chose:** use `incident.alert_ids` in all four, and keep the eval's
+"unmatched" list as a hard failure rather than a warning.
+
+**Worth keeping:** the bug was invisible in the unit tests and obvious the
+moment the eval ran against the real dataset. A metric that reports zero is
+more useful than a test that passes.
+
+### D51 - LangGraph nodes are async closures, not lambdas or partials
+
+**Chose:** `build_graph` wraps the parameterised nodes in `async def`
+closures.
+
+**Why:** LangGraph inspects a node callable to decide whether to await it and
+to validate its signature. A `lambda` returning a coroutine is registered as a
+sync node whose return value happens to be a coroutine object
+(`InvalidUpdateError: Expected dict, got <coroutine>`); a `functools.partial`
+is rejected outright (`has incorrect arguments`). Both failures were caught by
+the graph's own crash net and surfaced as `needs_human` results rather than
+tracebacks — which is the behaviour the brief asks for, demonstrated by
+accident.
+
+**Also:** `config` is a reserved parameter name on a LangGraph node. The nodes
+take `cfg`.
+
+### D52 - The live run was possible, through the cross-vendor fallback
+
+**Found:** `ANTHROPIC_API_KEY` is empty, so `triage-primary`
+(`anthropic/claude-sonnet-5-5`) and `triage-fallback`
+(`anthropic/claude-haiku-5-5`) both fail. `OPENAI_API_KEY` is set, so
+`triage-fallback-crossvendor` (`openai/gpt-4.1`) answers.
+
+**Chose:** run the live eval anyway and report which model actually answered.
+
+**Why this is worth more than a clean primary run:** it exercises the fallback
+chain end to end against real providers, which is failure path 3 in the plan.
+Every live verdict in this milestone is marked `used_fallback = true` and
+`model_used = gpt-4.1-2025-04-14`, and that is visible in the Langfuse trace,
+in the CLI output and in the `triage_results` table.
+
+**Caveat recorded plainly:** the live numbers describe `gpt-4.1`, not the
+configured primary. Agreement, cost and latency would all differ on
+`claude-sonnet-5-5`.
+
+**Also found:** the `litellm` container had been running for three hours with
+stale environment — it held the placeholder master key and no provider keys at
+all, while `.env` had both. Recreating the container fixed it. A long-running
+container does not notice `.env` changing, and `docker compose ps` says
+"healthy" regardless.
+
 ## Deferred, with a deadline
 
 | Thing | Where it lands |
@@ -628,4 +876,7 @@ repo performs one yet.
 | MinIO object-lock mirror actually written to | m5 — needs a registry login or another WORM store, see D12 |
 | Langfuse keys seeded automatically rather than by hand | m7 |
 | Intel fixtures re-recorded from real APIs (`--live`) | whenever keys exist |
+| A live triage run on the configured primary (`claude-sonnet-5-5`) | when `ANTHROPIC_API_KEY` is set, see D52 |
+| Triage results folded into the hash-chained audit log | m5 |
+| `assess` run as a worker off the incident stream, not a CLI pass | m6 |
 | ATT&CK bundle swapped for the full MITRE export | optional, `ATTACK_STIX_PATH` |

@@ -258,6 +258,20 @@ services:
       TELEMETRY_ENABLED: "false"
       LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
       AUTH_DISABLE_SIGNUP: "false"
+      # Provision the org, project and API keys on first boot, so a fresh
+      # clone can trace without anyone clicking through the UI first. These
+      # are local-dev values and are the only keys in this repo that are not
+      # read from the environment - they grant access to nothing but the
+      # Langfuse container on localhost.
+      LANGFUSE_INIT_ORG_ID: triage-local
+      LANGFUSE_INIT_ORG_NAME: Team Gamma
+      LANGFUSE_INIT_PROJECT_ID: triage-local
+      LANGFUSE_INIT_PROJECT_NAME: security-incident-triage
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-triage-local-dev}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-triage-local-dev}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-analyst@triage.local}
+      LANGFUSE_INIT_USER_NAME: Analyst
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-triage-local-dev}
     ports:
       - "3000:3000"
     logging: *default-logging

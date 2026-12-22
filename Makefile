@@ -8,7 +8,8 @@ endif
 
 .PHONY: help setup dataset test lint fmt up up-ui down logs ps replay dry-run verify clean \
 	migrate migrate-check correlate correlate-dry incidents timeline correlate-worker quality replay-correlate \
-        attack fixtures fixtures-check intel-demo intel-demo-fail intel-server
+        attack fixtures fixtures-check intel-demo intel-demo-fail intel-server \
+        triage-migrate triage triage-live triage-show triage-list eval eval-live eval-degraded
 
 help:
 	@echo "setup     create .venv and install the package (editable, with dev extras)"
@@ -26,6 +27,13 @@ help:
 	@echo "intel-demo       one lookup in fixture mode"
 	@echo "intel-demo-fail  the same lookup with VirusTotal forced to fail"
 	@echo "intel-server     run the intel MCP server on stdio"
+	@echo "triage-migrate   apply the triage migration"
+	@echo "triage           triage stored incidents with the deterministic fake"
+	@echo "triage-live      ... through the gateway instead (costs money)"
+	@echo "triage-show      one verdict and its citations: make triage-show INCIDENT=INC-..."
+	@echo "eval             labelled-dataset eval, fake model, no network"
+	@echo "eval-live        the same eval through the gateway (costs money)"
+	@echo "eval-degraded    the same eval with every intel source forced down"
 	@echo "clean     stop the stack and delete its volumes"
 
 setup:
@@ -114,6 +122,38 @@ correlate-worker:
 
 quality:
 	$(PY) tools/correlation_quality.py
+
+# ---------------------------------------------------------------------------
+# Triage (milestone 4). Everything defaults to the deterministic fake model,
+# so none of these need an API key. The *-live targets reach the gateway and
+# cost money.
+# ---------------------------------------------------------------------------
+
+triage-migrate:
+	$(PY) -m triage.assess migrate
+
+triage:
+	$(PY) -m triage.assess run --multi-only
+
+triage-live:
+	$(PY) -m triage.assess run --multi-only --live
+
+triage-show:
+	$(PY) -m triage.assess show $(INCIDENT)
+
+triage-list:
+	$(PY) -m triage.assess list
+
+eval:
+	$(PY) evals/run.py --quiet
+
+eval-live:
+	$(PY) evals/run.py --live --quiet
+
+# Forces every intel source to fail, to show the confidence penalty moving
+# incidents across the auto-close line on the real dataset.
+eval-degraded:
+	$(PY) evals/run.py --degrade-intel --quiet
 
 # Replay for a correlation demo: --no-rebase keeps the dataset's own clock.
 # Rebasing at speed compresses event time and over-links. See DECISIONS D29.
