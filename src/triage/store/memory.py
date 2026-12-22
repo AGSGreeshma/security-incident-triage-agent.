@@ -7,7 +7,7 @@ overwritten - so idempotency tests exercise the worker's real logic.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 
 from triage.schemas.alert import Alert
 from triage.store.base import IngestResult
@@ -34,6 +34,10 @@ class InMemoryAlertStore:
 
     async def get(self, alert_id: str) -> dict | None:
         return self.docs.get(alert_id)
+
+    async def iter_alerts(self) -> AsyncIterator[Alert]:
+        for doc in sorted(self.docs.values(), key=lambda d: (d["ts"], d["id"])):
+            yield Alert.model_validate(doc)
 
     async def count(self) -> int:
         return len(self.docs)

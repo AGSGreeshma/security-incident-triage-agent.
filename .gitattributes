@@ -15,4 +15,12 @@ Makefile        text eol=lf
 
 # Python stays LF for consistency across the team.
 *.py            text eol=lf
+
+# Docs and config, so a Windows checkout does not show them as modified.
 *.md            text eol=lf
+*.toml          text eol=lf
+
+# Migrations are checksummed by the runner. Reading them with Python's
+# universal newlines already makes the hash newline-independent (there is a
+# test), but pinning keeps `git diff` quiet across platforms either way.
+*.sql           text eol=lf

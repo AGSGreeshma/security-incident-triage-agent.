@@ -287,6 +287,42 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
+  # Milestone 3: alert stream -> incidents, on its own consumer group so
+  # correlation lagging never stalls ingest. --warm rebuilds the entity graph
+  # from OpenSearch on startup, since the engine holds it in memory (D28).
+  correlate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: triage/ingest:0.1.0
+    container_name: triage-correlate
+    command: ["python", "-m", "triage.correlate", "worker", "--warm"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      REDPANDA_BOOTSTRAP: redpanda:9092
+      ALERTS_TOPIC: ${ALERTS_TOPIC:-alerts.raw}
+      CORRELATE_CONSUMER_GROUP: ${CORRELATE_CONSUMER_GROUP:-triage-correlate}
+      CORRELATE_WINDOW_SECONDS: ${CORRELATE_WINDOW_SECONDS:-1800}
+      CORRELATE_DEGREE_CAP: ${CORRELATE_DEGREE_CAP:-25}
+      CORRELATE_DENY_EXTRA: ${CORRELATE_DENY_EXTRA:-}
+      CORRELATE_ALLOW: ${CORRELATE_ALLOW:-}
+      OPENSEARCH_URL: http://opensearch:9200
+      OPENSEARCH_ALERTS_INDEX: ${OPENSEARCH_ALERTS_INDEX:-alerts}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-triage}:${POSTGRES_PASSWORD:-triage-local-dev}@postgres:5432/${POSTGRES_DB:-triage}
+      ATTACK_STIX_PATH: /app/data/attack/enterprise-attack.json
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # The schema has to exist first. `python -m triage.correlate migrate` is a
+    # one-time step, not something a restarting worker should race on.
+    profiles: ["correlate"]
+    restart: unless-stopped
+    logging: *default-logging
+
 volumes:
   redpanda-data:
   opensearch-data:

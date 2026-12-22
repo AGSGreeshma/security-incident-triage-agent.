@@ -303,13 +303,295 @@ reports failure where there is none, which trains you to ignore the column.
 
 ---
 
+## Milestone 3 - correlation
+
+### D23 - Chained links, not all-pairs, inside the window
+
+**Chose:** for each entity, sort its alerts by `(ts, id)` and link
+*consecutive* pairs no further apart than the window.
+
+**Why:** an intrusion that runs for six hours in ten-minute steps is one story;
+two alerts six hours apart with nothing between them are not. All-pairs inside
+a fixed window also makes the answer depend on where the window's origin sits,
+which is not a property an investigator can reason about or an analyst can be
+taught.
+
+**Consequence:** an incident can span far more than 30 minutes, which is
+correct. The dataset's widest consecutive gap is 15m37s, so the default has
+real headroom and is not tuned to this data - there is a test pinning that a
+20-minute window gives an identical answer.
+
+---
+
+### D24 - Private IPs are correlation entities
+
+**Chose:** RFC1918 and other private addresses are entities. Loopback,
+link-local, multicast, unspecified and broadcast are not entities at all.
+
+**Why:** `Alert.indicators()` excludes private addresses because no threat-intel
+source can look one up. Correlation is the opposite case - internal pivots are
+the substance of lateral movement, and `10.4.2.17` identifies a host as well as
+a public address does. Excluding them cost the scan half of GT-INC-003
+entirely: the firewall and Zeek views of the same scan share only `src_ip` and
+`dst_ip`, both private.
+
+**Why the exclusions are at extraction, not in the denylist:** `127.0.0.1`
+identifies no particular machine, so there is nothing for a policy to decide
+about. A denylist entry would imply the question was open.
+
+---
+
+### D25 - Degree measured in distinct alerts, cap default 25
+
+**Chose:** an entity's degree is the number of distinct alerts it appears in;
+past 25 it links nothing.
+
+**Why that measure:** it is what actually drives merge blast radius, it is
+cheap to maintain incrementally (one counter per entity), and it is bounded by
+the corpus so it degrades predictably. The alternative - counting distinct
+co-occurring entities - catches the same hubs but is harder to explain to the
+analyst who has to tune it.
+
+**Why 25:** it sits above a busy real incident (the sample dataset's busiest
+entity touches 12 alerts of 53) and far below a hub. It is not a tuned value
+and this dataset never reaches it, which is stated in the README rather than
+glossed: on the demo data the cap is inert, and the guard is exercised by
+synthetic hub tests instead.
+
+**Not a fraction of the corpus:** 12/53 is 23%, so any percentage threshold
+tight enough to catch a hub in a large corpus would destroy a real incident in
+a small one.
+
+---
+
+### D26 - Denylist beats the allow-list; the allow-list beats the degree cap
+
+**Chose:** that precedence, with suppression recorded on the incident.
+
+**Why:** the lists encode operator intent and the cap is a heuristic, so intent
+wins over the heuristic. Where the two lists contradict each other the operator
+has said both "never" and "always", and the brief's rule - a wrong merge is
+worse than a split - resolves it toward "never".
+
+**Why suppression is recorded:** an incident that declined to link through
+`user:svc_backup` looks exactly like a quiet incident unless it says so. Each
+`IgnoredEntity` carries the key, the reason and the degree.
+
+---
+
+### D27 - The incident id comes from a seed alert, not from its members
+
+**Chose:** `INC-<sha256(seed_alert_id)[:12]>`, where the seed is the earliest
+alert known when the incident was created. A merge keeps the id whose seed is
+in the surviving component and records the other in `merged_ids`.
+
+**Why not hash the member set:** then every new alert renames the incident,
+which defeats the point of an id.
+
+**Why not re-canonicalise on rebuild:** a rebuild that renames incidents breaks
+every citation to them, and milestone 5 hashes incident ids into the audit
+chain. So a rebuild *preserves* existing ids, reconciling components against
+stored incidents.
+
+**Honest consequence:** ids depend on arrival order. The same alerts streamed
+and batch-loaded produce the same *grouping* with two different ids - verified
+against the live stack. Grouping is the correctness property and is tested as
+such; the id is an identity, and `merged_ids` plus the redirect table is the
+audit trail. This was a real bug before it was a decision: see D30.
+
+---
+
+### D28 - The engine holds the corpus in memory; rebuild is the recovery path
+
+**Chose:** `CorrelationEngine` keeps every alert it has seen in memory. The
+worker warms itself from the alert store on startup (`--warm`), and
+`rebuild` recomputes everything from OpenSearch.
+
+**Why:** at the scale this is built for - one replayed dataset, or a shift of
+alerts - it is the simpler and far more verifiable choice, and it lets the
+incremental path be checked against a pure function on every arrival order the
+tests try. A disk-backed graph would be the right call at a hundred million
+alerts and the wrong one here.
+
+**Deadline:** if the alert volume stops fitting, the engine needs the entity
+index in Postgres and the neighbourhood query against it. The seam is already
+there - `_neighbourhood` is the only thing that reads the whole index.
+
+---
+
+### D29 - Replaying faster than 1x distorts correlation; demo with --no-rebase
+
+**Found:** `replay.py --rebase` divides the dataset's gaps by `--speed` so the
+data looks live. The correlation window is 30 minutes of *event* time, so
+compressing event time changes what the window means. Measured on this dataset:
+1x exact; 10x, 60x and 300x each pull one unclustered alert into the largest
+incident - 18 wrongly merged pairs, precision 1.000 -> 0.943. Recall is
+unaffected, because compression only ever adds edges.
+
+**Chose:** leave the correlator alone and fix the demo. `replay.py
+--no-rebase` keeps the source clock, and the Makefile's `replay-correlate`
+target uses it.
+
+**Why not scale the window by the replay speed:** the correlator would then
+need to know it is being fed a replay, which is exactly the kind of mode a
+production system should not have. The distortion belongs to the replay tool,
+and `--no-rebase` already removes it.
+
+**Pinned:** `TestReplaySpeedDistortsCorrelation` asserts the measured numbers,
+so a change in this behaviour is visible rather than a surprise.
+
+---
+
+### D30 - A rebuild preserves incident ids and deletes what no longer exists
+
+**Found by running against Postgres, not by the unit tests.** The rebuild CLI
+used the pure assembler, which derives ids from each component's earliest
+alert. The streaming worker seeds ids from whichever alert created the
+incident. After a stream, a rebuild therefore wrote a *second* row per
+incident; `UNIQUE (alert_id)` moved the membership, leaving the worker's rows
+orphaned with a stale `alert_count`. Twelve incidents where there were ten.
+
+**Chose:** `rebuild` goes through the engine, seeded with the stored incidents
+(`CorrelationEngine.load`), so a component that still corresponds to an
+incident keeps its id; incidents left holding no alerts are deleted.
+
+**Why it mattered more than it looked:** a silently renamed incident is a
+broken citation once the audit log references incidents by id, and an orphaned
+row with a stale count is a lie in any dashboard that reads it.
+
+**Guarded:** `TestRebuildPreservesIdentity` covers the stream-then-rebuild
+sequence, the orphan deletion and the empty-incident case.
+
+---
+
+### D31 - Timelines exclude `Alert.message`, not just `Alert.raw`
+
+**Chose:** a timeline entry reads only the brief's allow-list - alert id,
+timestamp, source, rule name, severity, host, user, IPs, domain, technique ids.
+
+**Why `message` too:** the normalizer assembles it from source-provided free
+text - Okta's `displayMessage`, Sysmon's `CommandLine`. An attacker who
+controls a filename controls that string, milestone 4 feeds timelines to a
+model, and the brief's allow-list does not mention it. Excluding `raw` while
+piping `message` through would have been a boundary in name only.
+
+**Tested:** an injection string planted in `raw` and in `message` is absent
+from the serialized event, the rendered text and the summary; and every
+`CommandLine` in the real dataset is checked against the rendered timelines.
+
+---
+
+### D32 - Same-second, cross-source events are flagged, not silently ordered
+
+**Chose:** where two alerts from *different* sources share a second, both carry
+`order_ambiguous`. Same-source ties are not flagged.
+
+**Why:** sources write at different resolutions - Zeek has microseconds, the
+firewall and EDR truncate to the second - so a tie is an artefact of the
+tie-break, not evidence of sequence. Presenting it as a known order invites
+milestone 4 to read causation into it. One sensor's own sequence is generally
+trustworthy, and flagging same-source ties would mark most of a busy second for
+no gain.
+
+**Note on coverage:** the dataset at 1x has no ties at all, so the flag is
+exercised against real data by replaying at 60x, which compresses the clock and
+produces five of them. That also ties the milestone-1 replay path to this one.
+
+---
+
+### D33 - Migrations are numbered SQL files with checksums, not a framework
+
+**Chose:** `NNNN_name.sql`, applied in order inside a transaction with its
+ledger row, checksum recorded. An edited migration that was already applied is
+refused rather than reconciled.
+
+**Why:** milestone 5's audit schema has to be readable start to finish by a
+reviewer, and autogenerated migrations hide what actually runs. Refusing an
+edited file is the useful behaviour: it means the database and the repo
+disagree about history, which no amount of guessing fixes.
+
+---
+
+### D34 - psycopg needs a selector event loop on Windows
+
+**Found:** `InterfaceError: Psycopg cannot use the 'ProactorEventLoop' to run in
+async mode` - Python's default loop on Windows. It read as "database
+unavailable" until the DSN turned out to be fine.
+
+**Chose:** `triage.db.pool.configure_event_loop()`, called by the correlation
+CLI, selects the selector loop on Windows and does nothing elsewhere. aiokafka
+and opensearch-py both run on it.
+
+---
+
+### D35 - GT-INC-003 is not recoverable by entity correlation, and I did not force it
+
+**The finding.** The brief targets exactly 3 incidents on the 53-alert dataset.
+It yields 4. GT-INC-003 - "authorised vulnerability scan and a forgotten
+password (benign)" - bundles two causally unrelated things:
+
+* 10 alerts of a port scan (firewall + Zeek), held together by `scanner-01`,
+  `svc_scanner` and the private IPs of the scanner and its targets;
+* 5 Okta `user.session.start` events for `m.okafor` from one address.
+
+The two halves **share no entity**. The Okta events carry no host because
+`_okta()` in `normalize.py` hardcodes `host: None`, discarding device context
+that real Okta system-log events do carry (`device.name`). There is a test that
+proves the disjointness directly.
+
+**Chose:** build to the stated algorithm, report 4, and leave the dataset and
+the labels alone.
+
+**Why not force the merge:** joining entity-disjoint alerts means linking on
+something other than a shared entity, which requirement 1 forbids, and it would
+be a wrong merge - the error the brief explicitly ranks as worse than a split.
+A correlator that produces two benign clusters, both of which triage will
+auto-close, is behaving correctly; the label is what asserts a causal grouping
+the data cannot support.
+
+**Why not quietly regenerate the dataset:** the fix is small and real - teach
+`_okta()` to read `device.name`, emit it from the generator, and `m.okafor`'s
+sessions link to the scanned host they came from. Alert ids are derived from
+Okta's native `uuid`, so they would survive and the intel fixtures are keyed by
+indicator, so they would too. But it changes an artifact accepted at milestone
+1 and moves the eval target that milestone 4 will be measured against. That is
+a scope call to surface, not to assume.
+
+**Pinned, not hidden:** `test_the_dataset_collapses_into_three_incidents` is a
+`strict=True` xfail. Fix the normalizer and the test fails for passing, which
+forces the target and the constant to be updated deliberately.
+
+---
+
+### D36 - Five stale documents were deleted from the alerts index
+
+**Found:** `iter_alerts()` rejected 5 of the 53 stored alerts - the 65-character
+`sha256` from the milestone-1 dataset, indexed before milestone 2 tightened
+`Alert.hashes`. The committed dataset has the correct digest, but the store
+writes create-only, so a replay could never fix them.
+
+**Chose:** delete those 5 documents and replay, which re-created them from the
+corrected dataset. 53 documents, 53 valid.
+
+**Why it was safe:** a local dev index of synthetic data that regenerates in
+seconds, holding documents that violate the current contract.
+
+**Worth keeping:** `iter_alerts` logs and skips a rejected document rather than
+aborting - one bad document must not stop a rebuild - which is how the staleness
+was noticed at all. A schema tightening needs a reindex, and nothing in this
+repo performs one yet.
+
+---
+
 ## Deferred, with a deadline
 
 | Thing | Where it lands |
 |---|---|
-| Quarantined events routed to `alerts.quarantine` | m3 (topic exists, worker still logs only) |
+| Quarantined events routed to `alerts.quarantine` | m4 (topic exists, worker still logs only) |
 | ~~ATT&CK STIX bundle vendored for offline lookup~~ | done in m2 |
 | Audit tables, hash chain, `/audit/verify` | m5 |
+| Okta normalizer reading `device.name`, so GT-INC-003 is one cluster | needs the dataset regenerated - awaiting a call, see D35 |
+| Entity index moved to Postgres if alert volume outgrows memory | when it does, see D28 |
 | MinIO object-lock mirror actually written to | m5 — needs a registry login or another WORM store, see D12 |
 | Langfuse keys seeded automatically rather than by hand | m7 |
 | Intel fixtures re-recorded from real APIs (`--live`) | whenever keys exist |

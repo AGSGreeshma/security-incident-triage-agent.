@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -44,6 +44,10 @@ class AlertStore(Protocol):
     async def index_alerts(self, alerts: Sequence[Alert]) -> IngestResult: ...
 
     async def get(self, alert_id: str) -> dict | None: ...
+
+    def iter_alerts(self) -> AsyncIterator[Alert]:
+        """Every stored alert. Read side, used by the correlation rebuild."""
+        ...
 
     async def count(self) -> int: ...
 

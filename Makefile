@@ -7,6 +7,7 @@ PY := .venv/bin/python
 endif
 
 .PHONY: help setup dataset test lint fmt up up-ui down logs ps replay dry-run verify clean \
+	migrate migrate-check correlate correlate-dry incidents timeline correlate-worker quality replay-correlate \
         attack fixtures fixtures-check intel-demo intel-demo-fail intel-server
 
 help:
@@ -85,6 +86,39 @@ intel-demo-fail:
 
 intel-server:
 	$(PY) -m triage.intel.server
+
+# --- milestone 3: correlation -------------------------------------------
+migrate:
+	$(PY) -m triage.correlate migrate
+
+migrate-check:
+	$(PY) -m triage.correlate migrate --check
+
+# Rebuild every incident from the alerts in OpenSearch and persist them.
+correlate:
+	$(PY) -m triage.correlate rebuild
+
+# Same, printing only - no database needed.
+correlate-dry:
+	$(PY) -m triage.correlate rebuild --file data/alerts.ndjson --dry-run
+
+incidents:
+	$(PY) -m triage.correlate list
+
+# Print the largest incident with its timeline, straight from the dataset.
+timeline:
+	$(PY) -m triage.correlate show --file data/alerts.ndjson
+
+correlate-worker:
+	$(PY) -m triage.correlate worker
+
+quality:
+	$(PY) tools/correlation_quality.py
+
+# Replay for a correlation demo: --no-rebase keeps the dataset's own clock.
+# Rebasing at speed compresses event time and over-links. See DECISIONS D29.
+replay-correlate:
+	$(PY) replay.py --file data/alerts.ndjson --speed 1000 --no-rebase
 
 clean:
 	docker compose down -v

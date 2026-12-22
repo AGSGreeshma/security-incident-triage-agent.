@@ -6,7 +6,7 @@ confidence **with cited evidence**, and proposes containment as a **dry run**
 that a human must approve. Every step lands in an append-only, hash-chained
 audit log.
 
-> **Status: milestones 1–2 of 7 complete.** Ingest path, alert contract,
+> **Status: milestones 1–3 of 7 complete.** Ingest path, alert contract,
 > dataset, replay and the `intel` MCP server are built and tested.
 > Correlation, triage, the approval gate, the audit log and the console are
 > milestones 3–7. See [Milestone status](#milestone-status).
@@ -284,10 +284,139 @@ parsing:
 ATT&CK is the single exception: its names and tactics come from a file in this
 repo, not from a response, so they are trusted enough to show.
 
+## Correlation into incidents (`triage.correlate`)
+
+Deterministic code. No LLM call anywhere in this stage.
+
+```bash
+python -m triage.correlate migrate                 # apply SQL migrations
+python -m triage.correlate rebuild                 # recompute from OpenSearch
+python -m triage.correlate rebuild --file data/alerts.ndjson --dry-run
+python -m triage.correlate show --file data/alerts.ndjson
+python -m triage.correlate worker --warm           # follow the alert stream
+python tools/correlation_quality.py                # score against ground truth
+```
+
+### The algorithm
+
+Build a graph whose nodes are alerts and whose edges are shared entities -
+host, user, src/dst IP, domain, file hash. For each entity the policy permits,
+sort the alerts holding it by `(ts, id)` and link **consecutive** pairs no
+further apart than the window (default 30 minutes). Incidents are the connected
+components, found with union-find.
+
+Chaining rather than all-pairs: an intrusion that runs for six hours in
+ten-minute steps is one story, while two alerts six hours apart with nothing
+between them are not. All-pairs would also make the answer depend on where the
+window's origin sits, which is not something an investigator can reason about.
+
+`partition()` is a pure function of the alert set. Its first step is a group-by
+on entity, which discards arrival order, so **idempotence and
+order-independence hold by construction** rather than by testing. The
+incremental engine maintains the same partition as alerts stream in and is
+checked against the batch answer on every arrival order the tests try.
+
+Private IPs count as entities. Internal pivots are the substance of lateral
+movement, and `10.4.2.17` identifies a host as well as a public address does.
+Loopback, link-local, multicast and broadcast are dropped at extraction -
+they identify no particular machine, so there is nothing for a policy to decide.
+
+### Noise control
+
+A wrongly merged incident is worse than a split one, so three independent
+guards sit in front of every link:
+
+| Guard | Catches | Default |
+|---|---|---|
+| Allow-list | an entity the cap would wrongly suppress | empty |
+| Denylist (exact + glob) | public resolvers, machine accounts, placeholder values, the empty-file digest, `wpad.*`, `*.in-addr.arpa` | 30 keys, 6 patterns |
+| Degree cap | whatever the lists missed: gateways, monitoring accounts | 25 alerts |
+
+Precedence: denylist beats the allow-list (two contradictory instructions
+resolve to the safer one), and the allow-list beats the degree cap. Every
+suppression is recorded **on the incident** with its reason and the entity's
+degree, so an under-connected incident does not read like a quiet one.
+
+The cap counts distinct alerts an entity appears in. On the sample dataset
+nothing reaches it - the busiest entity touches 12 alerts of 53 - so the guard
+is exercised by synthetic hub tests, not by the demo data. That is stated
+rather than glossed: the cap is insurance, and this dataset does not need it.
+
+### Incident record
+
+Stable id derived from a *seed* alert, not from the member set, so it does not
+change when alerts join. A merge keeps one id and records the other in
+`merged_ids`; an absorbed id stays resolvable, because anything that cited it
+still has to land. Plus `alert_ids`, linking and ignored entities, first/last
+seen, max raw severity, ATT&CK techniques with tactics from the vendored STIX
+bundle, and `status: open`.
+
+### Timeline
+
+Ordered by `(ts, source, alert_id)`. Each entry cites its alert id and is built
+from allow-listed fields only: rule name, host, user, IPs, domain, technique.
+`Alert.raw` is excluded for the obvious reason. **`Alert.message` is excluded
+too**, which is less obvious - the normalizer assembles it from source free
+text such as Okta's `displayMessage` and Sysmon's `CommandLine`, so an attacker
+who controls a filename controls that string, and milestone 4 reads timelines.
+
+Where two alerts from *different* sources share a second, both are flagged
+`order_ambiguous`: sources write at different resolutions, and presenting a
+tie-break as a known sequence invites milestone 4 to read causation into it.
+Same-source ties are not flagged - one sensor's own sequence is trustworthy.
+
+### Persistence
+
+Six tables created by numbered SQL migrations under `migrations/`, applied by a
+runner that records each file's checksum and **refuses to proceed if an applied
+migration was edited**. `incident_alerts` carries a `UNIQUE (alert_id)`: one
+alert belongs to exactly one incident, enforced by the database rather than
+trusted to the correlator.
+
+### Quality
+
+`tools/correlation_quality.py` reports pairwise precision (wrong merges cost
+this), recall (wrong splits cost this), F1 and the adjusted Rand index, and
+names every wrongly merged or split pair. On the 53-alert dataset:
+
+```
+pairwise precision      : 1.0000
+pairwise recall         : 0.8567
+adjusted Rand index     : 0.8993
+wrongly MERGED pairs    : 0
+```
+
+GT-INC-001 and GT-INC-002 come out **exactly** as labelled. GT-INC-003 splits
+into two, which is a dataset defect rather than a correlator defect: it bundles
+an authorised vulnerability scan with a user re-authenticating five times, and
+the two halves **share no entity**, because the Okta normalizer hardcodes
+`host: None` and discards the device context real Okta events carry. No
+entity-based correlator can join them, and forcing it would be the wrong-merge
+the brief says to avoid. `tests/test_correlate_quality.py` proves the
+disjointness and pins the target of 3 as a strict `xfail`, so fixing the
+normalizer trips the test rather than passing silently.
+
+### Replay speed distorts correlation
+
+`replay.py --rebase` divides the dataset's gaps by `--speed` so the data looks
+live. The correlation window is 30 minutes of *event* time, so compressing
+event time changes what the window means: alerts an hour apart in the source
+arrive seconds apart and link. Measured here - 1x exact, 10x and above costs 18
+wrongly merged pairs, precision 1.000 to 0.943. Recall is untouched, because
+compression only ever adds edges.
+
+For a correlation demo, replay with `--no-rebase`:
+
+```bash
+python replay.py --file data/alerts.ndjson --speed 1000 --no-rebase
+```
+
+---
+
 ## Testing
 
 ```bash
-make test          # 480 tests
+make test          # 783 tests, 1 xfail
 make lint
 ```
 
@@ -310,6 +439,12 @@ covers:
 | **Intel resilience**: cache, timeout, 429, breaker, never-raises | `tests/test_intel_service.py` |
 | Fixture coverage for every dataset indicator | `tests/test_intel_fixtures.py` |
 | MCP tool surface, invalid arguments, degraded mode | `tests/test_intel_server.py` |
+| Entity extraction, denylist, degree cap, policy | `tests/test_correlate_entities.py` |
+| **Correlation grouping**: window, chaining, noise, determinism | `tests/test_correlate_partition.py` |
+| Merges, stable ids, incremental == batch, cap crossings | `tests/test_correlate_engine.py` |
+| Timeline order, ambiguity flag, **no free text from `raw`** | `tests/test_correlate_timeline.py` |
+| Incident persistence, migrations, worker, rebuild identity | `tests/test_correlate_repository.py` |
+| Quality vs ground truth, replay-speed distortion | `tests/test_correlate_quality.py` |
 
 ### Why idempotency gets its own file
 
@@ -326,7 +461,8 @@ may already have been triaged. Replaying ten times leaves the store unchanged.
       Done when alerts flow into OpenSearch.
 - [x] **2 — Intel MCP server** (VT, AbuseIPDB, MISP, ATT&CK), Redis cache,
       fixture mode, circuit breaker, failure handling.
-- [ ] 3 — Correlation into incidents + timeline
+- [x] **3 — Correlation into incidents + timeline.** Entity graph, union-find,
+      noise control, incremental engine, Postgres persistence, quality report.
 - [ ] 4 — LangGraph triage: severity, confidence, citations, auto-close, evals
 - [ ] 5 — Containment planner, dry-run playbooks, approval API, hash-chained audit log
 - [ ] 6 — Next.js analyst console
@@ -361,11 +497,25 @@ src/triage/
     cache.py  breaker.py    Redis/in-memory cache; per-source circuit breaker
     sources/                virustotal, abuseipdb, misp, attack (local STIX)
     server.py               the `intel` MCP server (stdio)
+  correlate/
+    entities.py             typed entities + allow/deny/degree-cap policy
+    unionfind.py            disjoint sets with deterministic roots
+    partition.py            the algorithm, as a pure function of the alert set
+    engine.py               incremental engine: merges, splits, stable ids
+    timeline.py             ordering, ambiguity flag, allow-listed fields only
+    models.py               Incident, TimelineEvent, IgnoredEntity
+    techniques.py           ATT&CK names/tactics from the vendored bundle
+    repository.py           Postgres + in-memory incident stores
+    worker.py               alert stream -> incidents
+    __main__.py             migrate / rebuild / list / show / worker
+  db/                       psycopg connections + the migration runner
+migrations/0001_incidents.sql  incidents, alerts, entities, techniques, timeline
 tools/generate_dataset.py   deterministic attack + ground truth
 tools/build_attack_bundle.py  local ATT&CK STIX bundle
 tools/record_fixtures.py    intel fixtures for every dataset indicator
 tools/intel_demo.py         CLI lookup, with --fail to force a degraded path
 tools/verify_milestone1.py  end-to-end check against the live stack
+tools/correlation_quality.py  precision/recall/ARI vs the ground truth
 data/                       generated dataset + ATT&CK bundle (committed)
 fixtures/intel/             recorded intel responses (committed)
 docs/plan.md                the plan this is built against
@@ -380,6 +530,10 @@ The full five-minute script lands in milestone 7. What runs today:
 
 ```bash
 docker compose up -d
-python replay.py --file data/alerts.ndjson --speed 60    # watch the queue fill
-python tools/verify_milestone1.py                        # prove it landed
+python -m triage.correlate migrate                       # one-time schema
+python replay.py --file data/alerts.ndjson --speed 1000 --no-rebase
+python tools/verify_milestone1.py                        # prove ingest landed
+python -m triage.correlate rebuild                       # alerts -> incidents
+python -m triage.correlate show                          # the attack timeline
+python tools/correlation_quality.py                      # score the grouping
 ```

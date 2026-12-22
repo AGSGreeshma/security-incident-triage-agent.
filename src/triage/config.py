@@ -49,6 +49,19 @@ class Settings(BaseSettings):
     misp_api_key: str = ""
     attack_stix_path: str = "data/attack/enterprise-attack.json"
 
+    # Correlation (milestone 3). Deterministic code, no LLM involved.
+    correlate_consumer_group: str = "triage-correlate"
+    #: Largest gap between two consecutive alerts sharing an entity that still
+    #: links them. Chained, so a long campaign stays one incident.
+    correlate_window_seconds: int = 30 * 60
+    #: Distinct alerts an entity may appear in before it stops linking. Guards
+    #: against hubs - gateways, monitoring accounts - merging the world.
+    correlate_degree_cap: int = 25
+    #: Comma-separated entity keys, e.g. "ip:10.0.0.1,user:svc_backup".
+    correlate_deny_extra: str = ""
+    #: Comma-separated keys that link even past the degree cap.
+    correlate_allow: str = ""
+
     # AI gateway - the ONLY way the app reaches a model (milestone 4)
     litellm_base_url: str = "http://localhost:4000"
     litellm_master_key: str = ""

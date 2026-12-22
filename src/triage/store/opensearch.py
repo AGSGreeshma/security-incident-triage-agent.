@@ -8,11 +8,12 @@ already been triaged can never be silently rewritten by a replay.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from opensearchpy import AsyncOpenSearch
 from opensearchpy.exceptions import NotFoundError, RequestError
+from pydantic import ValidationError
 
 from triage.logging import get_logger
 from triage.schemas.alert import Alert
@@ -124,6 +125,39 @@ class OpenSearchAlertStore:
         except NotFoundError:
             return None
         return doc.get("_source")
+
+    async def iter_alerts(self, *, page_size: int = 500) -> AsyncIterator[Alert]:
+        """Every alert in the index, oldest first.
+
+        Paged with search_after rather than scroll: no server-side cursor to
+        leak if the consumer stops early, and the sort key (ts, id) is the same
+        total order the correlator uses, so a rebuild sees alerts in a
+        reproducible sequence. A document the current Alert contract rejects is
+        logged and skipped - one bad document must not abort a rebuild.
+        """
+        await self._client.indices.refresh(index=self.index)
+        sort = [{"ts": "asc"}, {"id": "asc"}]
+        search_after: list[Any] | None = None
+        while True:
+            body: dict[str, Any] = {"size": page_size, "sort": sort, "query": {"match_all": {}}}
+            if search_after is not None:
+                body["search_after"] = search_after
+            response = await self._client.search(index=self.index, body=body)
+            hits = response.get("hits", {}).get("hits", [])
+            if not hits:
+                return
+            for hit in hits:
+                try:
+                    yield Alert.model_validate(hit["_source"])
+                except ValidationError as exc:
+                    log.warning(
+                        "stored_alert_rejected",
+                        alert_id=hit.get("_id"),
+                        error=str(exc).splitlines()[0],
+                    )
+            search_after = hits[-1].get("sort")
+            if search_after is None or len(hits) < page_size:
+                return
 
     async def count(self) -> int:
         await self._client.indices.refresh(index=self.index)
