@@ -1,4 +1,12 @@
-"""Structured logging. JSON in containers, human-readable on a TTY."""
+"""Structured logging. JSON in containers, human-readable on a TTY.
+
+**Everything goes to stderr.** structlog's default factory prints to stdout,
+which is wrong twice over: stdout is for a program's output, not its
+diagnostics, and the MCP servers in this repo speak JSON-RPC over stdout. A
+log line on that stream is a protocol frame the peer cannot parse. The intel
+server was doing exactly that - the client tolerated the garbage, so it looked
+like it worked.
+"""
 
 from __future__ import annotations
 
@@ -39,6 +47,8 @@ def configure_logging(level: str = "INFO", *, force_json: bool | None = None) ->
         wrapper_class=structlog.make_filtering_bound_logger(
             getattr(logging, level.upper(), logging.INFO)
         ),
+        # Not the default PrintLoggerFactory(), which writes to stdout.
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
         cache_logger_on_first_use=True,
     )
     _configured = True

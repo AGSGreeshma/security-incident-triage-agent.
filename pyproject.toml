@@ -39,6 +39,11 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["error::DeprecationWarning:triage.*"]
+markers = [
+    # Spawns the MCP server as a subprocess and talks to it over stdio.
+    # Slower than the rest; deselect with -m "not mcp".
+    "mcp: drives a real MCP stdio session",
+]
 
 [tool.ruff]
 line-length = 100

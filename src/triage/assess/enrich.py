@@ -25,13 +25,27 @@ confidence, not crash the run.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Sequence
+import json
+import os
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
 from triage.correlate.entities import DEFAULT_DENY, EntityKind, extract_entities
 from triage.correlate.models import Incident
-from triage.intel.models import EnrichmentBundle, EnrichmentTarget, InvalidTarget, TargetType
+from triage.intel.models import (
+    Enrichment,
+    EnrichmentBundle,
+    EnrichmentTarget,
+    FailureKind,
+    InvalidTarget,
+    SourceFailure,
+    TargetType,
+    Verdict,
+)
 from triage.logging import get_logger
 from triage.schemas.alert import Alert
 
@@ -138,19 +152,172 @@ def indicators_for(
     return ordered[:limit]
 
 
+#: Which MCP tool answers for which indicator type, and the argument name it
+#: expects. Kept as data so a drift between this and the server's signatures
+#: is one table to check rather than a chain of if-statements.
+MCP_TOOL_FOR: dict[TargetType, tuple[str, str]] = {
+    TargetType.IP: ("lookup_ip", "ip"),
+    TargetType.DOMAIN: ("lookup_domain", "domain"),
+    TargetType.SHA256: ("lookup_hash", "sha256"),
+    TargetType.TECHNIQUE: ("attack_technique", "technique_id"),
+}
+
+
 class MCPToolEnricher:
-    """Enrichment through the intel MCP server's own tool functions."""
+    """Enrichment over a real MCP session, the way an analyst's client sees it.
 
-    def __init__(self) -> None:
-        # Imported here so importing the graph does not pull in the MCP SDK
-        # for callers that inject their own enricher.
-        from triage.intel import server as intel_server
+    Spawns ``python -m triage.intel.server`` on stdio and calls its tools
+    through the protocol, rather than reaching past it into the service
+    object. That costs a subprocess and a round trip, and buys the thing worth
+    buying: triage and an analyst's MCP client exercise the same tool
+    signatures, the same validation and the same projection. A bug that only
+    shows up over the wire - a tool renamed, an argument spelled differently,
+    a result that does not serialise - is a bug this path finds.
 
-        self._server = intel_server
+    The session is opened on first use and kept for the life of the enricher,
+    because an incident's indicators are looked up together and a process
+    launch per indicator would dominate the latency.
+    """
+
+    def __init__(
+        self,
+        *,
+        command: str | None = None,
+        args: Sequence[str] | None = None,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> None:
+        self._command = command or sys.executable
+        self._args = list(args) if args is not None else ["-m", "triage.intel.server"]
+        self._env = env
+        self._cwd = cwd
+        self._client: Any = None
+        self._stack: AsyncExitStack | None = None
+        self._lock = asyncio.Lock()
+
+    async def _session(self) -> Any:
+        if self._client is not None:
+            return self._client
+        async with self._lock:
+            if self._client is not None:  # pragma: no cover - raced to it
+                return self._client
+            from mcp import Client, StdioServerParameters
+
+            params = StdioServerParameters(
+                command=self._command,
+                args=self._args,
+                env=self._env if self._env is not None else dict(os.environ),
+                cwd=self._cwd or os.getcwd(),
+            )
+            stack = AsyncExitStack()
+            client = await stack.enter_async_context(Client(params, raise_exceptions=True))
+            self._stack = stack
+            self._client = client
+            log.info("mcp_session_opened", server="intel", command=self._command)
+            return client
 
     async def lookup(self, target: EnrichmentTarget) -> EnrichmentBundle:
-        service = self._server.get_service()
-        return await service.lookup(target)
+        mapping = MCP_TOOL_FOR.get(target.type)
+        if mapping is None:
+            raise InvalidTarget(f"no MCP tool answers for {target.type.value}")
+        tool, argument = mapping
+
+        client = await self._session()
+        result = await client.call_tool(tool, {argument: target.value})
+        payload = getattr(result, "structured_content", None)
+        if payload is None:
+            # Older servers, or a tool that only returned text. Parse the one
+            # text block rather than guessing.
+            blocks = [b for b in (getattr(result, "content", None) or []) if hasattr(b, "text")]
+            if not blocks:
+                raise InvalidTarget(f"{tool} returned no readable result")
+            payload = json.loads(blocks[0].text)
+
+        return bundle_from_prompt_safe(payload, target)
+
+    async def aclose(self) -> None:
+        stack, self._stack, self._client = self._stack, None, None
+        if stack is not None:
+            await stack.aclose()
+            log.info("mcp_session_closed", server="intel")
+
+    # The session sits on an anyio task group, which must be entered and left
+    # in the same task. `async with` is the way to guarantee that; the lazy
+    # path in `_session()` exists for callers who hand the enricher to the
+    # graph and let it live for the process.
+    async def __aenter__(self) -> MCPToolEnricher:
+        await self._session()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+
+def bundle_from_prompt_safe(
+    payload: Mapping[str, Any],
+    target: EnrichmentTarget,
+) -> EnrichmentBundle:
+    """Rebuild a bundle from what an MCP tool returned.
+
+    The tool answers with ``prompt_safe()``, which is a *projection*: it drops
+    vendor prose and error detail on purpose. Reconstructing from it therefore
+    gives a bundle that carries less than the in-process one, and that is the
+    point - it carries exactly what is allowed to reach a prompt. The fields
+    triage actually reads (verdict, score, completeness, failed sources,
+    citations) all survive the round trip.
+    """
+    if not payload.get("ok", True):
+        kind = FailureKind.UNSUPPORTED
+        return EnrichmentBundle(
+            indicator=target.value,
+            indicator_type=target.type,
+            fetched_at=datetime.now(tz=UTC),
+            sources_failed=[
+                SourceFailure(source="intel-mcp", kind=kind, detail="tool rejected the argument")
+            ],
+        )
+
+    records: list[Enrichment] = []
+    now = datetime.now(tz=UTC)
+    for raw in payload.get("records", []) or []:
+        records.append(
+            Enrichment(
+                indicator=str(raw.get("indicator", target.value)),
+                indicator_type=TargetType(str(raw.get("indicator_type", target.type.value))),
+                verdict=Verdict(str(raw.get("verdict", "unknown"))),
+                score=float(raw.get("score", 0.0) or 0.0),
+                source=str(raw.get("source", "unknown")),
+                fetched_at=now,
+                cached=bool(raw.get("cached", False)),
+                raw_ref=raw.get("raw_ref"),
+                labels=list(raw.get("labels", []) or []),
+                stats=dict(raw.get("stats", {}) or {}),
+                attack_techniques=list(raw.get("attack_techniques", []) or []),
+                technique_name=raw.get("technique_name"),
+                technique_tactics=list(raw.get("technique_tactics", []) or []),
+                # The projection carries the failure *kind*, never the prose.
+                error=raw.get("error"),
+                failure_kind=FailureKind(raw["error"]) if raw.get("error") else None,
+            )
+        )
+
+    return EnrichmentBundle(
+        indicator=str(payload.get("indicator", target.value)),
+        indicator_type=TargetType(str(payload.get("indicator_type", target.type.value))),
+        verdict=Verdict(str(payload.get("verdict", "unknown"))),
+        score=float(payload.get("score", 0.0) or 0.0),
+        fetched_at=now,
+        records=records,
+        sources_ok=list(payload.get("sources_ok", []) or []),
+        sources_failed=[
+            SourceFailure(
+                source=str(f.get("source", "unknown")),
+                kind=FailureKind(str(f.get("kind", "http_error"))),
+                detail=str(f.get("kind", "http_error")),
+            )
+            for f in (payload.get("sources_failed", []) or [])
+        ],
+    )
 
 
 class ServiceEnricher:

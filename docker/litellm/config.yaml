@@ -7,24 +7,28 @@
 model_list:
   - model_name: triage-primary
     litellm_params:
-      model: anthropic/claude-sonnet-5-5
-      api_key: os.environ/ANTHROPIC_API_KEY
+      model: openai/gpt-4.1
+      api_key: os.environ/OPENAI_API_KEY
       temperature: 0
       max_tokens: 4096
 
   - model_name: triage-fallback
     litellm_params:
-      model: anthropic/claude-haiku-5-5
-      api_key: os.environ/ANTHROPIC_API_KEY
+      model: openai/gpt-4.1-mini
+      api_key: os.environ/OPENAI_API_KEY
       temperature: 0
       max_tokens: 4096
 
-  # Cross-provider backstop. Leave OPENAI_API_KEY empty to disable it.
+  # Cross-provider backstop: a different vendor, so a provider-wide outage or
+  # a content filter peculiar to one of them does not take out the whole
+  # chain. Inert while ANTHROPIC_API_KEY is empty - LiteLLM simply fails this
+  # entry over, which is why the chain below still ends somewhere useful.
   - model_name: triage-fallback-crossvendor
     litellm_params:
-      model: openai/gpt-4.1
-      api_key: os.environ/OPENAI_API_KEY
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
       temperature: 0
+      max_tokens: 4096
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
