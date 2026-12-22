@@ -15,3 +15,4 @@ Makefile        text eol=lf
 
 # Python stays LF for consistency across the team.
 *.py            text eol=lf
+*.md            text eol=lf
