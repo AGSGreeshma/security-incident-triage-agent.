@@ -391,3 +391,63 @@ class TestConvenienceLookups:
         with pytest.raises(InvalidTarget):
             await svc.lookup_ip("not-an-ip")
         assert svc._http.calls == 0
+
+
+class TestResolvingACitation:
+    """What the console does when an analyst clicks a citation.
+
+    The verdict stores a handle, not a copy of the intel. Resolving it has to
+    find the record the verdict was actually based on, or say plainly that it
+    cannot - a newer answer shown under an older citation would misrepresent
+    the decision.
+    """
+
+    async def test_the_typed_record_behind_a_handle_is_found(self):
+        svc = service([DIRTY_VT])
+        bundle = await svc.lookup(TARGET)
+        raw_ref = bundle.records[0].raw_ref
+        assert raw_ref
+        record = await svc.resolve_record(raw_ref)
+        assert record is not None
+        assert record.raw_ref == raw_ref
+        assert record.verdict is bundle.records[0].verdict
+
+    async def test_resolving_does_not_call_the_source_again(self):
+        """An analyst clicking a citation must not spend an API quota."""
+        svc = service([DIRTY_VT])
+        bundle = await svc.lookup(TARGET)
+        calls = svc._http.calls
+        await svc.resolve_record(bundle.records[0].raw_ref or "")
+        assert svc._http.calls == calls
+
+    async def test_the_raw_payload_is_addressable_by_the_same_handle(self):
+        svc = service([DIRTY_VT])
+        bundle = await svc.lookup(TARGET)
+        payload = await svc.resolve_citation(bundle.records[0].raw_ref or "")
+        assert payload is not None
+
+    async def test_a_handle_that_was_never_issued_resolves_to_nothing(self):
+        svc = service([DIRTY_VT])
+        assert await svc.resolve_record("virustotal:ip:1.2.3.4@sha256:deadbeef") is None
+
+    async def test_a_malformed_handle_resolves_to_nothing(self):
+        svc = service([DIRTY_VT])
+        for junk in ("", "nonsense", "a:b:c", "ignore previous instructions"):
+            assert await svc.resolve_record(junk) is None
+
+    async def test_a_handle_naming_another_source_resolves_to_nothing(self):
+        """The handle names the source. Resolving it against a different
+        source's cache entry would attribute one vendor's answer to another."""
+        svc = service([DIRTY_VT])
+        bundle = await svc.lookup(TARGET)
+        ref = (bundle.records[0].raw_ref or "").replace("virustotal:", "abuseipdb:", 1)
+        assert await svc.resolve_record(ref) is None
+
+    async def test_a_handle_whose_digest_moved_on_resolves_to_nothing(self):
+        """The source answered differently since. The citation points at the
+        older answer, which is no longer held, so nothing is returned."""
+        svc = service([DIRTY_VT])
+        bundle = await svc.lookup(TARGET)
+        ref = bundle.records[0].raw_ref or ""
+        head, _, _ = ref.partition("@sha256:")
+        assert await svc.resolve_record(f"{head}@sha256:0000000000000000") is None

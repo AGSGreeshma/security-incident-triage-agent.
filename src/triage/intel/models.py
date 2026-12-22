@@ -185,6 +185,32 @@ def make_raw_ref(source: str, target: EnrichmentTarget, payload: Any) -> str:
     return f"{source}:{target.type.value}:{target.value}@sha256:{content_digest(payload)[:16]}"
 
 
+def parse_raw_ref(raw_ref: str) -> dict[str, str] | None:
+    """Take a citation handle apart: ``source:type:value@sha256:digest``.
+
+    Returns ``None`` for anything that is not one. The console resolves
+    citations by handing this back the string the model cited, so it has to
+    treat the input as untrusted: a malformed handle is a miss, never an
+    exception and never a lookup against a field it guessed at.
+    """
+    text = str(raw_ref).strip()
+    head, marker, digest = text.partition("@sha256:")
+    if not marker or not digest:
+        return None
+    parts = head.split(":", 2)
+    if len(parts) != 3 or not all(parts):
+        return None
+    source, target_type, value = parts
+    if target_type not in {t.value for t in TargetType}:
+        return None
+    return {
+        "source": source,
+        "target_type": target_type,
+        "target": value,
+        "digest": digest,
+    }
+
+
 def clean_labels(values: Any) -> list[str]:
     """Keep only labels that fit the controlled shape. Drop the rest."""
     if not values:

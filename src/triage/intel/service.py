@@ -41,6 +41,7 @@ from triage.intel.models import (
     EnrichmentTarget,
     FailureKind,
     TargetType,
+    parse_raw_ref,
 )
 from triage.intel.sources import (
     AbuseIPDBSource,
@@ -283,6 +284,31 @@ class IntelService:
         """Fetch back the raw response a citation points at."""
         digest = digest_from_raw_ref(raw_ref)
         return None if digest is None else await load_raw(self.cache, digest)
+
+    async def resolve_record(self, raw_ref: str) -> Enrichment | None:
+        """The typed record behind a citation handle.
+
+        The handle carries the source and the indicator, so the record is
+        found without a database: it is the cache entry that enrichment wrote.
+        A record whose own ``raw_ref`` disagrees with the handle is not
+        returned - that means the source answered differently since, and
+        showing the newer answer under an older citation would misrepresent
+        what the verdict was based on.
+        """
+        parts = parse_raw_ref(raw_ref)
+        if parts is None:
+            return None
+        key = f"intel:v1:{parts['source']}:{parts['target_type']}:{parts['target']}"
+        entry = await self.cache.get(key)
+        if entry is None:
+            getter = getattr(self.cache, "get_stale", None)
+            entry = await getter(key) if getter is not None else None
+        if entry is None:
+            return None
+        record = self._record_from_cache(entry)
+        if record is None or record.raw_ref != raw_ref:
+            return None
+        return record
 
     # -- public API ---------------------------------------------------------
 

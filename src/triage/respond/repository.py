@@ -69,6 +69,10 @@ class PlanRepository(Protocol):
 
     async def approvals_for_plan(self, plan_id: str) -> list[Approval]: ...
 
+    async def approvals_for_incident(
+        self, incident_id: str, *, limit: int = 20
+    ) -> list[Approval]: ...
+
     async def consume_approval(
         self, plan_hash: str, *, by: str, needs_senior: bool = False
     ) -> tuple[Approval | None, str]: ...
@@ -186,6 +190,23 @@ class InMemoryPlanRepository:
             (a for a in self.approvals.values() if a.plan_id == plan_id),
             key=lambda a: a.granted_at,
         )
+
+    async def approvals_for_incident(
+        self, incident_id: str, *, limit: int = 20
+    ) -> list[Approval]:
+        """Every approval on any of this incident's plans, newest last.
+
+        Scoped to the incident rather than to one plan so that a console can
+        see an approval bound to a plan that has since been superseded. That
+        is the state worth showing loudly: the approval is real, and it will
+        not run the plan now on screen.
+        """
+        plan_ids = {p.id for p in self.plans.values() if p.incident_id == incident_id}
+        found = sorted(
+            (a for a in self.approvals.values() if a.plan_id in plan_ids),
+            key=lambda a: a.granted_at,
+        )
+        return found[-limit:]
 
     async def consume_approval(
         self, plan_hash: str, *, by: str, needs_senior: bool = False
@@ -523,6 +544,20 @@ class PostgresPlanRepository:
             )
             rows = await cur.fetchall()
         return [self._approval_from(row) for row in rows]
+
+    async def approvals_for_incident(
+        self, incident_id: str, *, limit: int = 20
+    ) -> list[Approval]:
+        conn = await self._connection()
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"SELECT {_APPROVAL_COLUMNS} FROM approvals a "  # noqa: S608
+                "WHERE a.plan_id IN (SELECT id FROM plans WHERE incident_id = %s) "
+                "ORDER BY a.granted_at DESC LIMIT %s",
+                (incident_id, limit),
+            )
+            rows = await cur.fetchall()
+        return [self._approval_from(row) for row in reversed(rows)]
 
     async def consume_approval(
         self, plan_hash: str, *, by: str, needs_senior: bool = False

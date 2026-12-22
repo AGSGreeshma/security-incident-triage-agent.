@@ -52,8 +52,8 @@ class EventKind(StrEnum):
 
     GENESIS = "genesis"
 
-    #: Milestone 4.
-    TRIAGE_RESULT = "triage_result"
+    #: Milestone 4, wired into the chain in milestone 6.
+    TRIAGE_COMPLETED = "triage_completed"
 
     #: Milestone 5.
     PLAN_PROPOSED = "plan_proposed"

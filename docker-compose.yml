@@ -378,7 +378,31 @@ services:
       timeout: 5s
       retries: 6
       start_period: 15s
-    profiles: ["api"]
+    profiles: ["api", "console"]
+
+  console:
+    build:
+      context: ./console
+      dockerfile: Dockerfile
+    image: triage/console:0.1.0
+    container_name: triage-console
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      # The browser talks to the console; the console talks to the API. No
+      # credential is configured here: the analyst signs in with their own.
+      TRIAGE_API_URL: http://api:8080
+      NODE_ENV: production
+    ports:
+      - "127.0.0.1:${CONSOLE_PORT:-3001}:3001"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    profiles: ["console"]
     restart: unless-stopped
     logging: *default-logging
 

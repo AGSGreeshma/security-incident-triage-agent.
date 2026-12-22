@@ -7,6 +7,7 @@ PY := .venv/bin/python
 endif
 
 .PHONY: help setup dataset test lint fmt up up-ui down logs ps replay dry-run verify clean \
+	plan-worker plan-worker-once console console-install console-build console-test console-e2e \
 	migrate migrate-check correlate correlate-dry incidents timeline correlate-worker quality replay-correlate \
         attack fixtures fixtures-check intel-demo intel-demo-fail intel-server \
         triage-migrate triage triage-live triage-show triage-list eval eval-live eval-degraded \
@@ -48,6 +49,10 @@ help:
 	@echo "plan-execute     run an approved plan against the sandbox"
 	@echo "sandbox          what the simulated environment holds"
 	@echo "api              run the console API (needs API_ANALYST_TOKEN)"
+	@echo "plan-worker      plan every needs_action incident, on a loop"
+	@echo "console          run the analyst console on :3001 (npm run dev)"
+	@echo "console-test     the console's component and integration tests"
+	@echo "console-e2e      the Playwright run against the live stack"
 	@echo "worm-probe       is there a store that ENFORCES object lock? exits 1 if not"
 	@echo "clean     stop the stack and delete its volumes"
 
@@ -218,6 +223,31 @@ sandbox:
 
 api:
 	$(PY) -m triage.api
+
+# The planning worker: proposes containment for every needs_action incident
+# that has no current plan, so the console needs no CLI step.
+plan-worker:
+	$(PY) -m triage.respond worker
+
+plan-worker-once:
+	$(PY) -m triage.respond worker --once
+
+# The analyst console. `console` runs it in development on :3001; the rest
+# are what CI would run.
+console:
+	cd console && npm run dev
+
+console-install:
+	cd console && npm install
+
+console-build:
+	cd console && npm run build
+
+console-test:
+	cd console && npm run test
+
+console-e2e:
+	cd console && npm run e2e
 
 # Exits 1 when the store accepts the object-lock API and ignores it, which is
 # what every store tried so far does. See DECISIONS D64.

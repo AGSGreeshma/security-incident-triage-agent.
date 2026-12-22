@@ -3,6 +3,9 @@
     GET  /healthz                     no auth; liveness only
     GET  /incidents                   list, with triage and plan status
     GET  /incidents/{id}              detail: timeline, triage, plan, dry run
+    GET  /incidents/{id}/evidence      every citation, resolved to what it cites
+    GET  /alerts/{id}                  one alert, typed fields only
+    POST /incidents/{id}/plan          propose containment, if it needs it
     POST /incidents/{id}/plan/approve approve the current plan  (approve scope)
     POST /incidents/{id}/plan/reject  reject it                 (approve scope)
     POST /incidents/{id}/plan/execute run it, if approved        (approve scope)
@@ -23,11 +26,18 @@ It does not accept a plan hash from the client. ``/plan/approve`` approves
 from it here. A client-supplied hash would let a caller approve a plan nobody
 had seen by sending its digest.
 
+It does not hand the console an alert's ``raw`` field. ``raw`` is the original
+source event: the most untrusted data in the system, kept out of prompts since
+milestone 1, and there is no reason to ship it to a browser either. The alert
+endpoint returns the normalized, typed fields. The console renders even those
+as plain text.
+
 Every state-changing call is audited, including the ones that are refused.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -42,6 +52,9 @@ from triage.audit.repository import AuditLog, audit_log_for
 from triage.config import Settings, get_settings
 from triage.correlate.models import Incident
 from triage.correlate.repository import IncidentRepository, repository_for
+from triage.intel.models import parse_raw_ref
+from triage.intel.service import IntelService
+from triage.llm.gateway import gateway_from_settings
 from triage.logging import configure_logging, get_logger
 from triage.respond.capability import CapabilityIssuer
 from triage.respond.executor import Executor
@@ -55,6 +68,11 @@ from triage.respond.models import (
 )
 from triage.respond.repository import PlanRepository, RepositoryError, plan_repository_for
 from triage.respond.sandbox import Sandbox
+from triage.respond.worker import PlanningService
+from triage.schemas.alert import Alert
+from triage.store.base import AlertStore
+from triage.store.opensearch import OpenSearchAlertStore
+from triage.tracing import Tracer
 
 log = get_logger(__name__)
 
@@ -68,11 +86,27 @@ async def lifespan(app: FastAPI):  # noqa: ANN201 - FastAPI lifespan
     app.state.triage = app.state.triage or triage_repository_for(settings.database_url)
     app.state.plans = app.state.plans or plan_repository_for(settings.database_url)
     app.state.audit = app.state.audit or audit_log_for(settings.database_url)
+    if app.state.alerts is None:
+        app.state.alerts = OpenSearchAlertStore(
+            settings.opensearch_url, settings.opensearch_alerts_index
+        )
+    if app.state.intel is None:
+        # Read-only here: the console resolves citations against what
+        # enrichment already cached. It never triggers a fresh lookup, so an
+        # analyst clicking a citation cannot spend an API quota.
+        try:
+            app.state.intel = IntelService.from_settings(settings)
+        except Exception as exc:  # noqa: BLE001 - citations degrade, the API does not
+            log.warning(
+                "intel_unavailable",
+                error=f"{type(exc).__name__}: {exc}",
+            )
     yield
-    for name in ("incidents", "triage", "plans", "audit"):
+    for name in ("incidents", "triage", "plans", "audit", "alerts", "intel", "planner"):
         repo = getattr(app.state, name, None)
-        if repo is not None:
-            await repo.close()
+        close = getattr(repo, "close", None) if repo is not None else None
+        if close is not None:
+            await close()
 
 
 def create_app(
@@ -84,6 +118,9 @@ def create_app(
     audit: AuditLog | None = None,
     executor: Executor | None = None,
     sandbox: Sandbox | None = None,
+    alerts: AlertStore | None = None,
+    intel: IntelService | None = None,
+    planner: PlanningService | None = None,
 ) -> FastAPI:
     """Build the app. Every dependency is injectable, for the tests."""
     resolved = settings or get_settings()
@@ -106,6 +143,9 @@ def create_app(
     app.state.audit = audit
     app.state.executor = executor
     app.state.sandbox = sandbox or Sandbox()
+    app.state.alerts = alerts
+    app.state.intel = intel
+    app.state.planner = planner
 
     app.add_middleware(
         CORSMiddleware,
@@ -147,6 +187,74 @@ def _executor(request: Request) -> Executor:
     )
     request.app.state.executor = built
     return built
+
+
+def _planner(request: Request) -> PlanningService:
+    """The planning service, built on first use.
+
+    Planning calls the gateway, so this is the one place in the API that
+    spends money. It proposes and dry-runs only: no capability token is minted
+    here and nothing it writes can execute without an analyst approval bound
+    to the plan's hash.
+    """
+    existing = request.app.state.planner
+    if existing is not None:
+        return existing
+    settings: Settings = request.app.state.settings
+    built = PlanningService(
+        incidents=request.app.state.incidents,
+        triage=request.app.state.triage,
+        plans=request.app.state.plans,
+        audit=request.app.state.audit,
+        client=gateway_from_settings(settings),
+        settings=settings,
+        alerts=request.app.state.alerts,
+        sandbox=request.app.state.sandbox,
+        tracer=Tracer.from_settings(settings),
+    )
+    request.app.state.planner = built
+    return built
+
+
+#: Worst first. An untriaged incident sorts below every triaged one: it has no
+#: severity yet, and guessing one here would be the console inventing a
+#: judgement the system has not made.
+_SEVERITY_ORDER = ("info", "low", "medium", "high", "critical")
+
+
+def _severity_rank(severity: str | None) -> int:
+    if severity is None:
+        return -1
+    try:
+        return _SEVERITY_ORDER.index(severity)
+    except ValueError:  # pragma: no cover - an unknown severity sorts last
+        return -1
+
+
+def _alert_view(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """One alert for the console: typed fields, no ``raw``.
+
+    Parsed through ``Alert`` rather than passed along: a document that no
+    longer fits the contract is a 502 here, not a surprise in a browser.
+    """
+    alert = Alert.model_validate(dict(doc))
+    return {
+        "id": alert.id,
+        "ts": alert.ts.isoformat(),
+        "source": alert.source,
+        "rule": alert.rule,
+        "rule_id": alert.rule_id,
+        "severity": alert.severity.value,
+        "message": alert.message,
+        "host": alert.host,
+        "user": alert.user,
+        "src_ip": alert.src_ip,
+        "dst_ip": alert.dst_ip,
+        "domain": alert.domain,
+        "hashes": alert.hashes,
+        "mitre_techniques": alert.mitre_techniques,
+        "untrusted": True,
+    }
 
 
 async def _incident_or_404(request: Request, incident_id: str) -> Incident:
@@ -250,8 +358,16 @@ def _register(app: FastAPI) -> None:  # noqa: C901 - one function, one route eac
                     "plan_status": plan.status.value if plan else None,
                     "plan_hash": plan.plan_hash if plan else None,
                     "needs_senior_approval": plan.needs_senior_approval if plan else False,
+                    # The queue shows an "enrichment incomplete" badge: a
+                    # verdict reached with a source down is still a verdict,
+                    # and an analyst should know which kind they are reading.
+                    "enrichment_complete": verdict.enrichment_complete if verdict else None,
+                    "failed_sources": verdict.failed_sources if verdict else [],
+                    "techniques": [t.technique_id for t in incident.techniques],
                 }
             )
+        # Worst first, then most recent first.
+        rows.sort(key=lambda row: (_severity_rank(row["severity"]), row["last_seen"]), reverse=True)
         return {"count": len(rows), "incidents": rows}
 
     @app.get("/incidents/{incident_id}", tags=["incidents"])
@@ -263,9 +379,10 @@ def _register(app: FastAPI) -> None:  # noqa: C901 - one function, one route eac
         incident = await _incident_or_404(request, incident_id)
         verdict = await request.app.state.triage.latest_for(incident_id)
         plan = await request.app.state.plans.latest_plan(incident_id)
-        approvals = (
-            await request.app.state.plans.approvals_for_plan(plan.id) if plan else []
-        )
+        # Scoped to the incident, not to the current plan: an approval bound
+        # to a plan that has since been superseded is exactly what the console
+        # needs to show, and it would be invisible from the plan alone.
+        approvals = await request.app.state.plans.approvals_for_incident(incident_id)
         executions = (
             await request.app.state.plans.executions_for(plan.id) if plan else []
         )
@@ -275,14 +392,180 @@ def _register(app: FastAPI) -> None:  # noqa: C901 - one function, one route eac
                 "alert_ids": list(incident.alert_ids),
                 "first_seen": incident.first_seen.isoformat(),
                 "last_seen": incident.last_seen.isoformat(),
-                "entities": [e.key for e in incident.entities],
-                "techniques": list(incident.techniques),
+                "status": incident.status.value,
+                "max_severity": incident.max_severity.value,
+                "merged_ids": list(incident.merged_ids),
+                "entities": list(incident.entities),
+                # The entities the correlator declined to link through, with
+                # the reason. Without these an under-connected incident looks
+                # the same as a quiet one.
+                "ignored_entities": [e.model_dump(mode="json") for e in incident.ignored_entities],
+                "techniques": [t.model_dump(mode="json") for t in incident.techniques],
                 "timeline": [e.model_dump(mode="json") for e in incident.timeline],
             },
             "triage": verdict.model_dump(mode="json") if verdict else None,
             "plan": _plan_view(plan),
             "approvals": [_approval_view(a) for a in approvals],
             "executions": [e.model_dump(mode="json") for e in executions],
+        }
+
+    @app.get("/alerts/{alert_id}", tags=["incidents"])
+    async def get_alert(
+        request: Request,
+        alert_id: str,
+        caller: ReadCaller,
+    ) -> dict[str, Any]:
+        """One alert, so a timeline row and a citation can link to it.
+
+        ``raw`` is not returned. It is the original source event and the most
+        untrusted thing the system holds; the normalized fields say everything
+        a triage decision was based on.
+        """
+        store: AlertStore | None = request.app.state.alerts
+        if store is None:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "no alert store is configured, so alerts cannot be shown",
+            )
+        try:
+            doc = await store.get(alert_id)
+        except Exception as exc:  # noqa: BLE001 - the store is a dependency
+            log.error("alert_lookup_failed", alert_id=alert_id, error=str(exc))
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                f"the alert store could not be reached: {type(exc).__name__}",
+            ) from exc
+        if not doc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no such alert: {alert_id}")
+        try:
+            return {"alert": _alert_view(doc)}
+        except Exception as exc:  # noqa: BLE001 - a stored doc off-contract
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                f"alert {alert_id} is stored in a shape this version rejects: {exc}",
+            ) from exc
+
+    @app.get("/incidents/{incident_id}/evidence", tags=["incidents"])
+    async def incident_evidence(
+        request: Request,
+        incident_id: str,
+        caller: ReadCaller,
+    ) -> dict[str, Any]:
+        """Every citation on the verdict, resolved to what it cites.
+
+        An alert citation resolves to the alert. An enrichment citation
+        resolves to the typed record the intel service cached under that exact
+        handle - and says so plainly when it cannot, which happens once the
+        cache entry has aged out. A citation that resolves to nothing is shown
+        as unresolved rather than dropped: the verdict did cite it.
+        """
+        await _incident_or_404(request, incident_id)
+        verdict = await request.app.state.triage.latest_for(incident_id)
+        if verdict is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                f"incident {incident_id} has not been triaged, so it has no evidence",
+            )
+
+        store: AlertStore | None = request.app.state.alerts
+        intel: IntelService | None = request.app.state.intel
+        resolved: list[dict[str, Any]] = []
+        for ref in verdict.evidence:
+            row: dict[str, Any] = {
+                "kind": ref.kind.value,
+                "ref": ref.ref,
+                "note": ref.note,
+                "resolved": False,
+                "alert": None,
+                "enrichment": None,
+                "unresolved_reason": "",
+            }
+            if ref.kind.value == "alert":
+                doc = None
+                if store is not None:
+                    try:
+                        doc = await store.get(ref.ref)
+                    except Exception as exc:  # noqa: BLE001 - degrade, do not fail
+                        row["unresolved_reason"] = (
+                            f"the alert store could not be reached: {type(exc).__name__}"
+                        )
+                if doc:
+                    try:
+                        row["alert"] = _alert_view(doc)
+                        row["resolved"] = True
+                    except Exception as exc:  # noqa: BLE001
+                        row["unresolved_reason"] = f"the stored alert is off-contract: {exc}"
+                elif not row["unresolved_reason"]:
+                    row["unresolved_reason"] = (
+                        "this alert is no longer in the alert store"
+                        if store is not None
+                        else "no alert store is configured"
+                    )
+            else:
+                handle = parse_raw_ref(ref.ref)
+                row["handle"] = handle
+                if handle is None:
+                    row["unresolved_reason"] = "not a citation handle this system issues"
+                elif intel is None:
+                    row["unresolved_reason"] = "no intel service is configured"
+                else:
+                    record = await intel.resolve_record(ref.ref)
+                    if record is None:
+                        row["unresolved_reason"] = (
+                            "the cached enrichment behind this citation has expired. "
+                            "The citation's digest is still recorded in the verdict."
+                        )
+                    else:
+                        row["enrichment"] = record.model_dump(mode="json")
+                        row["resolved"] = True
+            resolved.append(row)
+
+        return {
+            "incident_id": incident_id,
+            "input_digest": verdict.input_digest,
+            "confidence": verdict.confidence,
+            "model_confidence": verdict.model_confidence,
+            "confidence_penalty": verdict.confidence_penalty,
+            "enrichment_complete": verdict.enrichment_complete,
+            "failed_sources": verdict.failed_sources,
+            "count": len(resolved),
+            "unresolved": sum(1 for r in resolved if not r["resolved"]),
+            "evidence": resolved,
+        }
+
+    @app.post("/incidents/{incident_id}/plan", tags=["plan"])
+    async def propose_containment(
+        request: Request,
+        incident_id: str,
+        caller: ReadCaller,
+        force: Annotated[bool, Query()] = False,
+    ) -> dict[str, Any]:
+        """Propose containment for this incident, if it needs it.
+
+        Idempotent by default: an incident that already has a plan built
+        against the current verdict gets that plan back, not a second one and
+        not a second gateway bill. ``force=true`` re-plans an already-planned
+        incident; it cannot make a plan for one triage declined to plan.
+
+        Read scope, not approve scope. A proposal is a dry run with no
+        authority: approving it needs a separate analyst credential, which is
+        the credential the console does not hold until an analyst types it.
+        """
+        incident = await _incident_or_404(request, incident_id)
+        outcome = await _planner(request).plan_incident(incident, force=force)
+        if outcome.error:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                {
+                    "detail": f"planning failed: {outcome.error}",
+                    "incident_id": incident_id,
+                    "needs_human": True,
+                },
+            )
+        return {
+            "planned": outcome.planned,
+            "skipped": outcome.skipped or None,
+            "plan": _plan_view(outcome.plan),
         }
 
     @app.post("/incidents/{incident_id}/plan/approve", tags=["approval"])

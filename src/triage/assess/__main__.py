@@ -19,6 +19,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from triage.assess.audit import record_triage
 from triage.assess.enrich import Enricher, NullEnricher, ServiceEnricher
 from triage.assess.graph import TriageConfig, render_result, run_triage
 from triage.assess.models import Decision, TriageResult
@@ -27,6 +28,7 @@ from triage.assess.repository import (
     PostgresTriageRepository,
     TriageRepository,
 )
+from triage.audit.repository import AuditLog, InMemoryAuditLog, audit_log_for
 from triage.config import Settings, get_settings
 from triage.correlate.engine import assemble_incidents
 from triage.correlate.entities import CorrelationPolicy
@@ -101,6 +103,18 @@ def repository_for(args: argparse.Namespace, settings: Settings) -> TriageReposi
     return PostgresTriageRepository(settings.database_url)
 
 
+def audit_for(args: argparse.Namespace, settings: Settings) -> AuditLog:
+    """The chain to record verdicts in.
+
+    ``--dry-run`` gets an in-memory chain rather than ``None``: the append path
+    is then exercised on every run, so a payload that the audit log would
+    refuse is found by the cheap command, not the one that writes.
+    """
+    if getattr(args, "dry_run", False) or getattr(args, "no_audit", False):
+        return InMemoryAuditLog()
+    return audit_log_for(settings.database_url)
+
+
 # --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
@@ -172,9 +186,11 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
         enricher = enricher_for(args, settings)
         tracer = tracer_for(args, settings)
         repo = repository_for(args, settings)
+        audit = audit_for(args, settings)
         config = TriageConfig(model=args.model or settings.triage_model)
 
         results: list[TriageResult] = []
+        audited: list[int] = []
         try:
             for incident in incidents:
                 result = await run_triage(
@@ -194,12 +210,20 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
                         incident_id=incident.id,
                         error=f"{type(exc).__name__}: {exc}",
                     )
+                else:
+                    # Only a stored verdict is an audited verdict: the chain
+                    # says what the system decided and kept, and a verdict that
+                    # failed to save was not kept.
+                    seq = await record_triage(audit, result)
+                    if seq is not None:
+                        audited.append(seq)
                 print(render_result(result))
                 print()
         finally:
             tracer.flush()
             await client.aclose()
             await repo.close()
+            await audit.close()
 
         closed = sum(1 for r in results if r.decision is Decision.AUTO_CLOSE)
         human = sum(1 for r in results if r.decision is Decision.NEEDS_HUMAN)
@@ -209,6 +233,11 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
             f"triaged {len(results)}: auto_close={closed} needs_action={action} "
             f"needs_human={human}  cost=${cost:.4f}"
         )
+        if audited:
+            span = f"{audited[0]}" if len(audited) == 1 else f"{audited[0]}-{audited[-1]}"
+            print(f"audit: {len(audited)} triage_completed entries at seq {span}")
+        elif results:
+            print("audit: nothing recorded (see the log for why)", file=sys.stderr)
         return 0
 
     try:
@@ -284,6 +313,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-enrich", action="store_true", help="skip intel lookups")
     run.add_argument("--no-trace", action="store_true", help="skip Langfuse")
     run.add_argument("--dry-run", action="store_true", help="do not write to Postgres")
+    run.add_argument(
+        "--no-audit",
+        action="store_true",
+        help="keep the verdict out of the audit chain (for replaying a verdict)",
+    )
     run.add_argument(
         "--multi-only",
         action="store_true",

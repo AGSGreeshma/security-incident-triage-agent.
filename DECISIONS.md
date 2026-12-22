@@ -1171,6 +1171,240 @@ detail as it likes and cannot cause any of it.
 Verified over a real stdio session: six calls including a protected target and
 a malformed address, and the sandbox recorded nothing.
 
+## Milestone 6 - the analyst console
+
+### D68 - Triage lands in the chain as hashes, not as prose
+
+`triage_completed` records the incident, the decision, the severity, the
+confidence and its penalty, the model, the tokens and the cost - and then the
+rationale as a SHA-256 and the citations as a digest over `(kind, ref,
+sha256(note))`. The prose itself is not in the chain.
+
+Two reasons, and the second is the one that decided it.
+
+An audit entry is a record of what was decided, not a second copy of the thing
+decided about. The rationale is already stored, typed and escaped, in
+`triage_results`; the hash lets anyone prove the stored text is the text that
+was decided on, which is all the chain owes them.
+
+And `build_payload` refuses a payload containing a credential-shaped key. A
+model that writes *"the alert quoted api_key=sk-live-..."* would make the
+audit write fail - turning a model's choice of words into an outage in the
+audit path. Hashing the rationale means no sentence the model can produce can
+break the chain. There is a test for exactly that.
+
+The enum member was renamed `TRIAGE_RESULT` -> `TRIAGE_COMPLETED`. It had
+never been written to the log, so there was nothing to migrate, and the
+brief's name is the better one: it records that triage finished, not the
+result itself.
+
+A failed audit append logs loudly and returns `None`. The verdict is already
+in Postgres; losing it as well because the chain was briefly unreachable
+would be the worse outcome. The gap is visible - the sequence numbers do not
+lie - and the CLI prints "audit: nothing recorded (see the log for why)".
+
+### D69 - One planning service, three callers
+
+`respond/worker.py` holds `PlanningService`. The CLI, the API and the loop all
+go through it, so "propose, record, dry run" exists once.
+
+`needs_plan` compares the stored plan's `triage_digest` with the verdict's
+`input_digest`. A loop waking every thirty seconds therefore spends nothing on
+an incident nothing has changed about, and a re-triage after new alerts
+produces a *new* plan with a new hash rather than editing the old one - which
+matters, because an approval is bound to a hash and a mutated plan would
+silently inherit an approval nobody gave it.
+
+An invalid plan counts as a current plan. Without that, a plan the validator
+refuses would be re-proposed every pass, billing for the same refusal all day.
+It is re-planned when triage changes, which is when there is something new to
+say.
+
+The batch cap (5 a pass) is a spend guard. A correlation run that produces
+fifty `needs_action` incidents should wake someone up, not quietly bill for
+fifty planning calls.
+
+The worker writes as `agent:planner`, which `is_agent_actor` refuses to let
+approve anything. Automating the proposal changes nothing about the gate.
+
+### D70 - Proposing a plan needs read scope, not approve scope
+
+`POST /incidents/{id}/plan` is behind the read credential. A proposal is a dry
+run with no authority: it writes a plan row, a `plan_proposed` audit entry and
+a set of dry-run results, and none of them can execute. Approving still needs
+the separate analyst credential.
+
+The cost is that an analyst's credential can spend gateway money. That is
+bounded - the call is idempotent, so an incident with a current plan returns
+it without calling the model, and `force=true` is the only way to re-plan.
+Putting it behind the approval credential would have meant an analyst needs
+the approval credential to *see* a plan, which inverts the point of separating
+them.
+
+`force` overrides "already planned". It does not override "do not plan this":
+an auto-closed or `needs_human` incident is never planned, however the call is
+made.
+
+### D71 - The console holds the analyst's token, and nothing else
+
+Sign-in posts the token to the console's own route handler, which checks it
+against the API and puts it in an **httpOnly, SameSite=Strict** cookie. No
+page and no script in a page ever holds a credential; a test asserts
+`localStorage`, `sessionStorage` and `document.cookie` appear nowhere in the
+source, and the end-to-end run reads `document.cookie` in a real browser and
+asserts the token is not in it.
+
+The approval credential is **not** stored at all. It is typed into the confirm
+dialog, sent with that one request in a header the console's route handler
+turns into a bearer token, and dropped when the dialog closes. That is what
+"the approval API requires a separate analyst credential" looks like from the
+analyst's side, and it is why the console can be left open on a desk without
+leaving containment one click away.
+
+The console never holds the service or executor credential. It has no way to
+mint a capability token, which is the only thing that moves a tool out of dry
+run.
+
+### D72 - Every API call goes through an allow-list, not a passthrough proxy
+
+`/api/triage/[...path]` forwards to the API, and the path is matched against a
+table of (method, pattern) first. A handler that forwarded any path its own
+scripts named would be an open relay into the API with the analyst's
+credential attached - including to `/docs`, to `/openapi.json`, and to
+anything a later version adds.
+
+It relays the API's status and body unchanged. A 403 from the approval gate
+reaches the screen as a 403 in the server's own words.
+
+### D73 - Untrusted text goes through one component, and a grep proves it
+
+`PlainText`, `PlainTextBlock` and `PlainRecord` are the only way untrusted
+strings are rendered. React escapes interpolated strings anyway; the
+components exist so the rule has one place to live and one place to check.
+
+`tests/no-raw-html.test.ts` is a grep as a test: no `dangerouslySetInnerHTML`,
+no `innerHTML`, no `eval`, no `new Function`, no markdown or HTML renderer
+imported anywhere in `src/`. It strips comments first, because several files
+explain in prose why they do not use `localStorage` and a test that cannot
+tell an explanation from a use punishes documentation.
+
+Nine injection payloads are asserted against every untrusted surface: alert
+message and rule, enrichment labels, the model's rationale and citation notes,
+audit payload values, incident ids, and the server's own error strings. The
+end-to-end run repeats it in a real browser, where `onerror` and `<script>`
+would actually fire, and asserts no dialog opened and no element was built
+from the payload.
+
+### D74 - The console greys out no button, ever
+
+Approve, Reject and Execute are always clickable. Not for an invalid plan, not
+for one that already ran, not when there is no approval.
+
+A disabled button is a decision about authorization, and that decision is the
+server's. It would also hide the thing worth seeing: the refusal. An analyst
+who clicks Execute on an unapproved plan learns, in the server's words, that
+containment needs an approval bound to that exact hash - and the refusal is
+audited. A greyed-out button teaches nothing and proves nothing.
+
+The console does show the gate's state as the server reports it: a live
+approval with its countdown, one already used, one bound to a plan that has
+since changed ("approval invalid"), and the senior-credential requirement.
+
+### D75 - Severity is never colour alone
+
+Each level carries a glyph, the word, and a colour, in that order of
+importance: `▲▲ CRITICAL`, `▲ HIGH`, `● MEDIUM`, `▼ LOW`, `· INFO`, each with
+an `aria-label`. A test asserts the five glyphs are distinct and that every
+level is reachable by its accessible name. An unknown severity from the API
+renders as "not triaged" rather than as a guess.
+
+### D76 - The alert endpoint does not return `raw`
+
+`raw` is the original source event: the most untrusted data in the system,
+kept out of prompts since milestone 1. `GET /alerts/{id}` returns the
+normalized, typed fields and drops it. The console has no use for it that
+would survive the question "and what do you do with it once you have it?",
+and an endpoint that returns it is one dangerouslySetInnerHTML away from
+mattering.
+
+The typed fields are returned verbatim, not escaped server-side. Escaping in
+the API would corrupt the evidence an analyst is reading - the alert really
+did say that - so the API marks the payload `untrusted: true` and the console
+renders it as text.
+
+### D77 - A citation resolves to what was cited, or says it cannot
+
+`GET /incidents/{id}/evidence` resolves every citation on the verdict. An
+alert citation resolves to the alert. An enrichment citation resolves through
+`IntelService.resolve_record`, which finds the cache entry whose own `raw_ref`
+matches the handle exactly - so a source that has answered differently since
+does not get shown under the older citation.
+
+When the cached record has aged out, the row says so: *"the cached enrichment
+behind this citation has expired. The citation's digest is still recorded in
+the verdict."* The citation is never dropped. The verdict did cite it, and an
+evidence panel that quietly disagrees with the verdict is worse than one that
+admits a gap.
+
+Resolving never calls a source. An analyst clicking a citation cannot spend an
+API quota.
+
+### D78 - Approvals are read per incident, not per plan
+
+`approvals_for_incident` joins through `plans`, so the console sees an
+approval bound to a plan that has since been superseded. That is exactly the
+state worth showing loudly - the approval is real and it will not run the plan
+on screen - and it is invisible from the current plan alone.
+
+"Already used" is scoped to the current plan's hash. An approval consumed
+against an earlier plan says nothing about this one, and reporting it as used
+would tell an analyst their fresh plan had already run.
+
+### D79 - The console is exercised against the production build
+
+`next dev` on this machine (Next 16.5.3, Node 24, Windows) serves the page but
+never hydrates it: the hot-reload websocket handshake fails in Chromium and
+the form stays dead. It reproduces with no custom config and no proxy, so it
+is not something this code does. `npm run serve` (build, then start) works,
+and that is what the screenshots and the Playwright run use.
+
+Two related fixes came out of chasing it, and both are right regardless: the
+proxy matcher no longer covers `/_next/`, and the security headers no longer
+apply to it either. `'unsafe-eval'` is allowed in development only; the
+production CSP has neither it nor any other escape hatch. `'unsafe-inline'`
+for scripts remains in both, because the App Router inlines its own bootstrap
+and a nonce policy would need middleware on every page - so the CSP is not
+what stops injected markup here. Rendering text as text is.
+
+### D80 - End-to-end assertions name an element, not a sentence
+
+The expiry test first asserted on the words "this approval expired". That text
+appears twice on the page: once in the banner the console shows when an
+approval's window has shut, and once inside an execution the server refused
+earlier, quoting its own reason. A refusal from a previous run therefore
+satisfied the assertion while a freshly granted approval was still live, and
+the test both passed and failed in the same breath.
+
+Server prose is untrusted-shaped data as far as a test is concerned: it is
+written to be read, not matched. So the banner and the refusal each carry a
+test id (`approval-expired`, `refusal`), the expiry check polls *both* halves
+together - the live panel gone **and** the lapsed banner up - and the
+execution refusal is matched inside the refusal banner rather than anywhere on
+the page. The test now takes the full minute of the shortened TTL, which is
+the point: it watches a real window shut.
+
+### D81 - The Playwright run loads its own credentials
+
+`npx playwright test` with no credentials in the environment used to fail with
+"element is not enabled", because the sign-in button is disabled until a token
+is typed - a failure that reads like a hydration bug and sent a good half hour
+after the wrong thing. The config now reads a gitignored `console/.env.e2e`
+itself (a ten-line parser, not a new dependency; anything already exported
+wins so CI can pass them in), each suite skips with a named reason when the
+credential it needs is absent, and `signIn` asserts the token is non-empty
+before it touches the page.
+
+
 ## Deferred, with a deadline
 
 | Thing | Where it lands |
@@ -1183,9 +1417,10 @@ a malformed address, and the sandbox recorded nothing.
 | Langfuse keys seeded automatically rather than by hand | m7 |
 | Intel fixtures re-recorded from real APIs (`--live`) | whenever keys exist |
 | A live triage run on the configured primary (`claude-sonnet-5-5`) | when `ANTHROPIC_API_KEY` is set, see D52 |
-| Triage results folded into the hash-chained audit log | m6 — plan, approval and execution events are chained; the triage write itself is not yet |
-| `assess` run as a worker off the incident stream, not a CLI pass | m6 |
+| ~~Triage results folded into the hash-chained audit log~~ | done in m6, see D68 |
 | ATT&CK bundle swapped for the full MITRE export | optional, `ATTACK_STIX_PATH` |
-| The planner run as a worker off the triage stream, not a CLI pass | m6 |
+| ~~The planner run as a worker off the triage stream, not a CLI pass~~ | done in m6: `python -m triage.respond worker`, see D69 |
 | Real analyst usernames added to `PROTECTED_USERS` | at deployment, see D57 |
-| Next.js console against this API | m7 |
+| ~~Next.js console against this API~~ | done in m6 |
+| `assess` run as a worker off the incident stream | m7 - the planner worker is done, triage is still a CLI pass |
+| Dashboards (Langfuse, cost, refusal counts) | m7 |

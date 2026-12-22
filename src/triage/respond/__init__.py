@@ -61,6 +61,14 @@ from triage.respond.tools import (
     run,
     tool_names,
 )
+from triage.respond.worker import (
+    PLANNER_ACTOR,
+    PlanningService,
+    PlanOutcome,
+    PlanSweep,
+    needs_plan,
+    run_worker,
+)
 
 __all__ = [
     "AGENT_ACTOR_PREFIXES",
@@ -69,6 +77,7 @@ __all__ = [
     "DEFAULT_TOKEN_TTL_SECONDS",
     "MAX_PLAN_ACTIONS",
     "NOT_PROTECTED",
+    "PLANNER_ACTOR",
     "Approval",
     "ApprovalDecision",
     "ApprovalError",
@@ -78,8 +87,11 @@ __all__ = [
     "Execution",
     "ExecutionOutcome",
     "Plan",
+    "PlanOutcome",
     "PlanStatus",
+    "PlanSweep",
     "PlannedAction",
+    "PlanningService",
     "ProtectedAssets",
     "Protection",
     "ProtectionReason",
@@ -96,6 +108,7 @@ __all__ = [
     "describe",
     "get_sandbox",
     "is_agent_actor",
+    "needs_plan",
     "new_approval",
     "parse_arguments",
     "plan_hash_for",
@@ -103,6 +116,7 @@ __all__ = [
     "registry",
     "require_senior",
     "run",
+    "run_worker",
     "set_sandbox",
     "tool_names",
 ]

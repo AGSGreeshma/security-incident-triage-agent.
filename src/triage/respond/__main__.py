@@ -1,6 +1,7 @@
 """Containment CLI: propose, show, approve, reject, execute, sandbox.
 
-    python -m triage.respond plan INC-...        [--live] [--all]
+    python -m triage.respond plan INC-...        [--live] [--all] [--force]
+    python -m triage.respond worker              [--once] [--interval S] [--batch N]
     python -m triage.respond show INC-...
     python -m triage.respond approve INC-...     --approver analyst:you@... [--senior]
     python -m triage.respond reject INC-...      --approver analyst:you@...
@@ -12,6 +13,11 @@
 the same identities, so there is no weaker path here than over HTTP. It does
 require ``--approver`` to be typed out: there is no default analyst, because a
 default would be an identity nobody chose, recorded as if they had.
+
+``worker`` is the loop the console relies on: it plans every needs_action
+incident that has no current plan, so an analyst never has to ask for a CLI
+run before there is something to approve. It proposes and dry-runs only; the
+approval gate is exactly as it is everywhere else.
 
 ``execute`` needs ``CAPABILITY_SECRET`` set. Without it no capability token can
 be minted, and every tool stays a dry run - which is the correct behaviour for
@@ -40,16 +46,18 @@ from triage.respond.models import (
     PlanStatus,
     new_approval,
 )
-from triage.respond.planner import (
-    PlannerConfig,
-    propose_plan,
-    reason_not_to_plan,
-    should_plan,
-)
 from triage.respond.protected import ProtectedAssets
 from triage.respond.repository import RepositoryError, plan_repository_for
 from triage.respond.sandbox import get_sandbox
 from triage.respond.tools import registry
+from triage.respond.worker import (
+    DEFAULT_BATCH,
+    DEFAULT_INTERVAL_SECONDS,
+    PLANNER_ACTOR,
+    PlanningService,
+    run_worker,
+)
+from triage.store import OpenSearchAlertStore
 from triage.tracing import Tracer
 
 log = get_logger(__name__)
@@ -65,6 +73,32 @@ def _stores():  # noqa: ANN202 - a tuple of four repositories
     )
 
 
+def _planning_service(*, trace: bool, alerts: bool = True):  # noqa: ANN202
+    """A planning service plus the handles the caller has to close."""
+    settings = get_settings()
+    incidents_repo, triage_repo, plans, audit = _stores()
+    client = gateway_from_settings(settings)
+    store = (
+        OpenSearchAlertStore(settings.opensearch_url, settings.opensearch_alerts_index)
+        if alerts
+        else None
+    )
+    service = PlanningService(
+        incidents=incidents_repo,
+        triage=triage_repo,
+        plans=plans,
+        audit=audit,
+        client=client,
+        settings=settings,
+        alerts=store,
+        assets=ProtectedAssets.from_settings(settings),
+        sandbox=get_sandbox(),
+        tracer=Tracer.from_settings(settings) if trace else None,
+        actor=PLANNER_ACTOR,
+    )
+    return service, (incidents_repo, triage_repo, plans, audit, client, store)
+
+
 async def _close(*repos: object) -> None:
     for repo in repos:
         close = getattr(repo, "close", None)
@@ -72,20 +106,21 @@ async def _close(*repos: object) -> None:
             await close()
 
 
-async def cmd_plan(incident_ids: list[str], every: bool, live: bool, trace: bool) -> int:
-    settings = get_settings()
-    incidents_repo, triage_repo, plans, audit = _stores()
-    client = gateway_from_settings(settings)
-    tracer = Tracer.from_settings(settings) if trace else None
-    assets = ProtectedAssets.from_settings(settings)
-
+async def cmd_plan(
+    incident_ids: list[str],
+    every: bool,
+    live: bool,
+    trace: bool,
+    force: bool = False,
+) -> int:
+    service, handles = _planning_service(trace=trace)
     try:
         if every:
-            incidents = await incidents_repo.list_incidents(limit=200)
+            incidents = list(await service.incidents.list_incidents(limit=200))
         else:
             incidents = []
             for incident_id in incident_ids:
-                found = await incidents_repo.get(incident_id)
+                found = await service.incidents.get(incident_id)
                 if found is None:
                     print(f"no such incident: {incident_id}", file=sys.stderr)
                     return 2
@@ -100,88 +135,62 @@ async def cmd_plan(incident_ids: list[str], every: bool, live: bool, trace: bool
 
         planned = 0
         for incident in incidents:
-            verdict = await triage_repo.latest_for(incident.id)
-            if verdict is None:
-                print(f"{incident.id}: not triaged yet; run `python -m triage.assess run` first")
+            outcome = await service.plan_incident(incident, force=force)
+            if outcome.skipped or outcome.error:
+                print(outcome.summary_line())
                 continue
-            if not should_plan(verdict):
-                print(f"{incident.id}: no plan - {reason_not_to_plan(verdict)}")
-                continue
-
-            alerts = await _alerts_for(incident)
-            plan = await propose_plan(
-                incident,
-                alerts,
-                verdict,
-                client=client,
-                config=PlannerConfig(model=settings.triage_model, assets=assets),
-                tracer=tracer,
-            )
-            await plans.save_plan(plan)
-            await audit.append(
-                EventKind.PLAN_PROPOSED
-                if plan.status is PlanStatus.PROPOSED
-                else EventKind.PLAN_REJECTED_INVALID,
-                "agent:planner",
-                plan.audit_payload(),
-                incident_id=incident.id,
-                plan_hash=plan.plan_hash,
-            )
+            plan = outcome.plan
+            assert plan is not None  # noqa: S101 - planned implies a plan
             print(plan.render())
-
-            if plan.actions:
-                issuer_secret = settings.capability_secret or "dry-run-only-no-execution"
-                executor = Executor(
-                    plans,
-                    audit,
-                    issuer=CapabilityIssuer(secret=issuer_secret),
-                    sandbox=get_sandbox(),
-                )
-                results = await executor.dry_run(plan)
-                plan = plan.model_copy(update={"dry_run": results})
-                await plans.save_plan(plan)
+            if plan.dry_run:
                 print()
                 print("  dry run:")
-                for result in results:
+                for result in plan.dry_run:
                     print(f"    {result.summary_line()}")
                     if result.blast_radius:
                         print(f"      blast radius: {result.blast_radius}")
             print()
             planned += 1
 
-        if tracer is not None:
-            tracer.flush()
+        if service.tracer is not None:
+            service.tracer.flush()
         print(f"{planned} plan(s) proposed")
         return 0
     finally:
-        await client.aclose()
-        await _close(incidents_repo, triage_repo, plans, audit)
+        await _close(*handles)
 
 
-async def _alerts_for(incident: object) -> list:  # noqa: ANN001, ANN201
-    """Load the incident's alerts from the dataset file.
+async def cmd_worker(
+    once: bool,
+    interval: float,
+    batch: int,
+    trace: bool,
+) -> int:
+    """Plan every incident that needs one, now and then every ``interval``."""
+    service, handles = _planning_service(trace=trace)
+    try:
+        if once:
+            sweep = await run_worker(service, batch=batch, once=True)
+            for outcome in sweep.outcomes:
+                print(outcome.summary_line())
+            print(sweep.summary_line())
+            return 0
 
-    The planner needs the alerts to build the entity allow-list, and the
-    alert store is OpenSearch while everything else here is Postgres. Reading
-    the replayed file keeps this command from needing a second backend; the
-    API gets the same list from the incident's stored entities.
-    """
-    from pathlib import Path
-
-    from triage.normalize import normalize_line
-
-    path = Path("data/alerts.ndjson")
-    if not path.exists():
-        return []
-    member_ids = set(getattr(incident, "alert_ids", ()))
-    alerts = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        alert = normalize_line(line)
-        if alert.id in member_ids:
-            alerts.append(alert)
-    return alerts
+        print(
+            f"planning worker: every {interval:g}s, at most {batch} plan(s) a pass. "
+            "Ctrl-C to stop.",
+            file=sys.stderr,
+        )
+        stop = asyncio.Event()
+        try:
+            await run_worker(service, interval=interval, batch=batch, stop=stop)
+        except KeyboardInterrupt:  # pragma: no cover - interactive
+            stop.set()
+        return 0
+    finally:
+        if service.tracer is not None:
+            service.tracer.flush()
+        await _close(*handles)
 
 
 async def cmd_show(incident_id: str) -> int:
@@ -374,6 +383,17 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--all", action="store_true", dest="every", help="every incident")
     plan.add_argument("--live", action="store_true", help="acknowledge this calls the gateway")
     plan.add_argument("--no-trace", action="store_true", help="skip Langfuse")
+    plan.add_argument(
+        "--force",
+        action="store_true",
+        help="re-plan an incident that already has a current plan",
+    )
+
+    worker = sub.add_parser("worker", help="plan every needs_action incident, on a loop")
+    worker.add_argument("--once", action="store_true", help="one pass, then exit")
+    worker.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SECONDS)
+    worker.add_argument("--batch", type=int, default=DEFAULT_BATCH, help="plans per pass")
+    worker.add_argument("--no-trace", action="store_true", help="skip Langfuse")
 
     show = sub.add_parser("show", help="print a plan, its approvals and executions")
     show.add_argument("incident_id")
@@ -410,7 +430,17 @@ def main(argv: list[str] | None = None) -> int:
             print("give an incident id or --all", file=sys.stderr)
             return 2
         return asyncio.run(
-            cmd_plan(args.incident_ids, args.every, args.live, not args.no_trace)
+            cmd_plan(
+                args.incident_ids,
+                args.every,
+                args.live,
+                not args.no_trace,
+                args.force,
+            )
+        )
+    if args.command == "worker":
+        return asyncio.run(
+            cmd_worker(args.once, args.interval, args.batch, not args.no_trace)
         )
     if args.command == "show":
         return asyncio.run(cmd_show(args.incident_id))

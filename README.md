@@ -6,12 +6,12 @@ confidence **with cited evidence**, and proposes containment as a **dry run**
 that a human must approve. Every step lands in an append-only, hash-chained
 audit log.
 
-> **Status: milestones 1–5 of 7 complete.** Ingest path, alert contract,
+> **Status: milestones 1–6 of 7 complete.** Ingest path, alert contract,
 > dataset, replay, the `intel` MCP server, correlation into incidents,
-> LangGraph triage, and now the containment planner, the approval gate, the
-> simulated executor, the hash-chained audit log and the console API are built
-> and tested. The Next.js console and the dashboards are milestones 6–7. See
-> [Milestone status](#milestone-status).
+> LangGraph triage, the containment planner, the approval gate, the simulated
+> executor, the hash-chained audit log, the console API, and now the Next.js
+> analyst console and the planning worker. Dashboards and the deploy are
+> milestone 7. See [Milestone status](#milestone-status).
 >
 > **Nothing in this system can act on a real network.** Containment executes
 > against a recording sandbox, and the only route past a dry run is a
@@ -829,6 +829,9 @@ python -m triage.api          # refuses to start without API_ANALYST_TOKEN
 |---|---|
 | `GET /healthz` | none |
 | `GET /incidents`, `GET /incidents/{id}` | read |
+| `GET /incidents/{id}/evidence` | read |
+| `GET /alerts/{id}` | read |
+| `POST /incidents/{id}/plan` | read |
 | `POST /incidents/{id}/plan/approve` | approve |
 | `POST /incidents/{id}/plan/reject` | approve |
 | `POST /incidents/{id}/plan/execute` | approve |
@@ -849,7 +852,229 @@ The API never accepts a plan hash from the client — it approves the incident's
 current stored plan and computes the hash itself. A client that could name the
 hash could approve a plan it had never been shown.
 
-CORS is open to `API_CORS_ORIGINS` (the Next.js console) and nothing else.
+CORS is open to `API_CORS_ORIGINS` and nothing else — though the console does
+not use it: the browser talks to the console, and the console talks to the
+API, so no cross-origin request is made in the normal path.
+
+`POST /incidents/{id}/plan` is behind the **read** credential, not the
+approval one. A proposal is a dry run with no authority, and an analyst should
+not need the credential that authorises containment in order to see what
+containment would be. It is idempotent: an incident whose plan was built
+against the current verdict gets that plan back without calling the model.
+`?force=true` re-plans; nothing re-plans an incident triage declined to plan.
+
+`GET /alerts/{id}` does not return `raw`. That field is the original source
+event, the most untrusted data in the system, and the console has no use for
+it. The typed fields are returned verbatim and flagged `untrusted: true` —
+escaping them in the API would corrupt the evidence an analyst is reading.
+
+`GET /incidents/{id}/evidence` resolves every citation on the verdict to the
+alert or the cached enrichment record behind it. A citation that no longer
+resolves is returned as unresolved **with the reason**, never dropped: the
+verdict did cite it.
+
+---
+
+## The analyst console (`console/`)
+
+A Next.js 16 App Router console on the API above. Five screens: sign-in, the
+incident queue, incident detail, the containment plan, and the audit chain.
+
+```bash
+cd console
+npm install
+cp .env.example .env            # TRIAGE_API_URL, nothing secret
+npm run serve                   # build, then serve on :3001
+```
+
+Or with the stack:
+
+```bash
+docker compose --profile console up -d   # brings up the api too
+```
+
+### The credential never reaches a script
+
+Sign-in posts the analyst token to the console's own route handler, which
+checks it against the API and returns it as an **httpOnly, SameSite=Strict**
+cookie. Every call the browser makes goes to `/api/triage/...` on the console,
+which attaches the bearer token server-side.
+
+So no page, and nothing running in a page, ever holds a credential. A test
+asserts `localStorage`, `sessionStorage` and `document.cookie` appear nowhere
+in `console/src`, and the Playwright run reads `document.cookie` in a real
+browser and asserts the token is not in it.
+
+**Approving uses a different credential, and the console does not store it at
+all.** It is typed into the confirm dialog, sent with that one request, and
+dropped when the dialog closes. The console holds no service or executor
+credential in any form, and has no way to mint a capability token — which is
+the only thing that moves a containment tool out of dry run.
+
+### Untrusted text is rendered as text
+
+Alert fields, intel labels and the model's own rationale go through
+`PlainText`, `PlainTextBlock` or `PlainRecord` and nothing else. There is no
+`dangerouslySetInnerHTML`, no `innerHTML`, no markdown renderer and no HTML
+parser anywhere in the console, and `tests/no-raw-html.test.ts` is a grep that
+fails the build if one appears.
+
+Nine injection payloads — `<script>`, `<img onerror>`, `<svg onload>`,
+`javascript:` URLs, a `</style>` break-out, a template-injection string and
+"ignore previous instructions" — are asserted against every untrusted surface:
+alert message and rule, enrichment labels, model rationale and citation notes,
+audit payload keys *and* values, incident ids, and the server's own error
+strings. The end-to-end run repeats it in a real browser, where `onerror`
+would actually fire, and asserts no dialog opened and no element was built
+from the payload.
+
+### The console decides nothing
+
+Approve, Reject and Execute are never greyed out — not for an invalid plan,
+not for one that has already run. Every click reaches the server, and the
+server's refusal is shown in the server's own words with the note
+*"Authorization is decided by the server, not by this console. Nothing was
+changed."*
+
+A disabled button would be the console making an authorization decision, and
+it would hide the refusal that proves the gate works.
+
+What the console does show is the gate's state as the API reports it:
+
+| State | What the analyst sees |
+|---|---|
+| no approval | "Execution will be refused until an analyst approves this exact plan hash." |
+| approved | the approver, a live countdown, and "single-use" |
+| expired | "this approval expired … Approve the plan again to reopen it." |
+| already used | when and by whom it was consumed |
+| plan changed after approval | **"approval invalid"**, with both hashes |
+| protected asset in scope | "senior approval required" on the plan and on the action |
+
+### Every state change passes a confirm step
+
+The dialog shows the **whole** plan hash — not truncated, because a truncated
+hash is one you cannot check — every target with its tool and reversibility,
+the senior-credential warning when one applies, a required reason for a
+rejection, and the credential field.
+
+### Failure states
+
+| Failure | What the screen does |
+|---|---|
+| API unreachable | "the triage API could not be reached. Nothing was changed." |
+| session refused (401) | says the session was refused; the proxy sends you back to sign-in |
+| gateway down during planning | 502 relayed as "planning failed", flagged `needs_human` |
+| enrichment incomplete | a badge on the queue row and on the incident, naming the failed sources |
+| confidence penalty | shown as model-said vs recorded, with the reason |
+| citation unresolved | the row stays, with "the cached enrichment behind this citation has expired" |
+| chain tampered | **TAMPERED**, the reason, and the first broken entry's seq and hash |
+| no checkpoint stored | INTACT, plus "a chain whose tail was cut would still verify" |
+
+No blank screens: every empty list says why it is empty, and every error is a
+sentence rather than a stack trace.
+
+### Accessibility and colour
+
+Severity is never carried by colour alone. Each level has a glyph, the word,
+and an `aria-label`: `▲▲ CRITICAL`, `▲ HIGH`, `● MEDIUM`, `▼ LOW`, `· INFO`.
+A test asserts the five glyphs are distinct and that each level is reachable
+by its accessible name. The layout is built for 1280px, focus is never
+removed, the dialog is a labelled `role="dialog"` that closes on Escape, and
+tables carry captions.
+
+### Screenshots
+
+| Screen | |
+|---|---|
+| Sign-in | [`docs/screenshots/01-login.png`](docs/screenshots/01-login.png) |
+| Incident queue | [`docs/screenshots/02-queue.png`](docs/screenshots/02-queue.png) |
+| Incident detail (timeline, evidence, entities, ATT&CK) | [`docs/screenshots/03-incident.png`](docs/screenshots/03-incident.png) |
+| Containment plan + confirm step | [`docs/screenshots/04-plan-confirm.png`](docs/screenshots/04-plan-confirm.png) |
+| Audit chain, verified | [`docs/screenshots/05-audit-verify.png`](docs/screenshots/05-audit-verify.png) |
+| **Failure state**: the read credential trying to approve | [`docs/screenshots/06-failure-refused.png`](docs/screenshots/06-failure-refused.png) |
+
+### Console tests
+
+```bash
+cd console
+npm run test        # 151 component and integration tests (Vitest)
+npm run e2e         # 15 Playwright tests, against the live stack
+```
+
+The end-to-end run needs the stack up and credentials in a gitignored
+`console/.env.e2e`, which the Playwright config loads by itself (anything
+already exported wins, so CI can pass them in instead):
+
+```bash
+E2E_ANALYST_TOKEN=...      # same as API_ANALYST_TOKEN
+E2E_APPROVAL_TOKEN=...     # same as API_APPROVAL_TOKEN
+E2E_SENIOR_TOKEN=...       # same as API_SENIOR_TOKEN
+E2E_INCIDENT_A=INC-...     # an incident with an unapproved plan
+CONSOLE_URL=http://127.0.0.1:3001
+```
+
+Without them the suite skips rather than failing on an empty token. Run the
+console from a production build (`npm run serve`), not `next dev` - see D79.
+
+There is no `npm run lint`: Next 16 removed `next lint`, and rather than pull
+in ESLint and its tree for one command the console is checked by
+`npm run typecheck` (`tsc --noEmit`, strict) plus the test suite, which
+includes a test that greps the source for `dangerouslySetInnerHTML`,
+`innerHTML`, `eval`, `localStorage` and markdown or HTML renderers.
+
+Start the API with `APPROVAL_TTL_MINUTES=1` for that run: one test watches an
+approval's window actually close, and fifteen minutes is a long time to watch.
+That test takes about a minute because it waits for the real window to shut;
+the other fourteen take under a second each.
+
+---
+
+## The planning worker
+
+Milestone 5 left planning to a CLI command. It now runs by itself, so an
+analyst opening the console never has to ask an engineer to run anything:
+
+```bash
+python -m triage.respond worker              # every 30s, at most 5 plans a pass
+python -m triage.respond worker --once       # one pass, then exit
+```
+
+It plans every `needs_action` incident that has no current plan, proposes and
+dry-runs only, and writes as `agent:planner` — a service identity that can
+never approve anything. A plan already built against the current verdict is
+skipped without calling the model, so a quiet loop costs nothing; a re-triage
+that changes the verdict produces a **new** plan with a new hash rather than
+editing the old one, because an approval is bound to a hash.
+
+The console can also ask for one directly (`POST /incidents/{id}/plan`), which
+is what the "Propose containment" button does when an incident has no plan.
+
+---
+
+## Triage in the audit chain
+
+Every verdict now appends a `triage_completed` entry, carrying hashes rather
+than prose:
+
+```json
+{
+  "incident_id": "INC-373e4aa551ec",
+  "decision": "auto_close", "severity": "low",
+  "confidence": 1.0, "model_confidence": 1.0, "confidence_penalty": 0.0,
+  "input_digest": "6bea2e253dcabc4180dfbccaeff68f38",
+  "rationale_sha256": "eab026dd0f1140124be3fe648851feb8ad16e434bd740630cf816d3ca7c0be5c",
+  "rationale_chars": 213,
+  "evidence_count": 1, "evidence_digest": "8c39ac7f55231a6c...",
+  "model_used": "triage-primary", "cost_usd": 0.002144, "trace_id": "f55f65ca-..."
+}
+```
+
+The rationale and the citation notes are the model's own words; they are
+stored, typed, in `triage_results`, and committed to in the chain as digests.
+That keeps the chain a record of what was decided rather than a second copy of
+the thing decided about — and it means no sentence a model can produce can
+break the audit write, which a credential-shaped string in a rationale
+otherwise would.
 
 ---
 
