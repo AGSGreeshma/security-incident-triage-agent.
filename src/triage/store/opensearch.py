@@ -9,6 +9,7 @@ already been triaged can never be silently rewritten by a replay.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 from opensearchpy import AsyncOpenSearch
@@ -17,7 +18,7 @@ from pydantic import ValidationError
 
 from triage.logging import get_logger
 from triage.schemas.alert import Alert
-from triage.store.base import IngestResult
+from triage.store.base import HourBucket, IngestResult
 
 log = get_logger(__name__)
 
@@ -163,6 +164,44 @@ class OpenSearchAlertStore:
         await self._client.indices.refresh(index=self.index)
         response = await self._client.count(index=self.index)
         return int(response.get("count", 0))
+
+    async def hourly_counts(self) -> list[HourBucket]:
+        """Alerts per hour, bucketed on ``ts`` - the alert's own clock.
+
+        ``size: 0`` so no documents come back: this is an aggregation, and an
+        alert's ``raw`` field is untrusted source data that has no business
+        being shipped around for a dashboard count.
+        """
+        await self._client.indices.refresh(index=self.index)
+        response = await self._client.search(
+            index=self.index,
+            body={
+                "size": 0,
+                "aggs": {
+                    "per_hour": {
+                        "date_histogram": {
+                            "field": "ts",
+                            "fixed_interval": "1h",
+                            "min_doc_count": 1,
+                            "time_zone": "UTC",
+                        }
+                    }
+                },
+            },
+        )
+        buckets = response.get("aggregations", {}).get("per_hour", {}).get("buckets", [])
+        out: list[HourBucket] = []
+        for bucket in buckets:
+            millis = bucket.get("key")
+            if millis is None:  # pragma: no cover - OpenSearch always sends it
+                continue
+            out.append(
+                HourBucket(
+                    hour=datetime.fromtimestamp(int(millis) / 1000, tz=UTC),
+                    alerts=int(bucket.get("doc_count", 0)),
+                )
+            )
+        return out
 
     async def close(self) -> None:
         await self._client.close()

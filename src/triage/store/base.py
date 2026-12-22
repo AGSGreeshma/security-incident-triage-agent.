@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Protocol, runtime_checkable
 
 from triage.schemas.alert import Alert
@@ -35,6 +36,17 @@ class IngestResult:
         return self.indexed + self.duplicates + self.failed
 
 
+@dataclass(frozen=True, slots=True)
+class HourBucket:
+    """One hour of alert arrivals, on the alerts' own clock."""
+
+    hour: datetime
+    alerts: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {"hour": self.hour.isoformat(), "alerts": self.alerts}
+
+
 @runtime_checkable
 class AlertStore(Protocol):
     """Write-side contract. Writes are create-only, so replays are no-ops."""
@@ -50,5 +62,14 @@ class AlertStore(Protocol):
         ...
 
     async def count(self) -> int: ...
+
+    async def hourly_counts(self) -> list[HourBucket]:
+        """Alerts per hour, bucketed on the alert's own clock.
+
+        Deliberately not on ingest time: replay speed is a demo knob, and an
+        arrival rate measured against it says more about the knob than about
+        the attack. See DECISIONS D82.
+        """
+        ...
 
     async def close(self) -> None: ...

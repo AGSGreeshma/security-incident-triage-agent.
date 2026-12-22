@@ -14,6 +14,9 @@ RUN npm ci
 
 COPY tsconfig.json next.config.ts postcss.config.mjs tailwind.config.ts ./
 COPY src ./src
+# Empty but required: the runtime stage copies it, and `next build` does not
+# create it. A missing public/ fails the build rather than the request.
+COPY public ./public
 RUN npm run build
 
 FROM node:22-alpine AS runtime

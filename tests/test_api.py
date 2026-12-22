@@ -13,7 +13,8 @@ protected asset.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -34,6 +35,7 @@ from triage.respond.repository import InMemoryPlanRepository
 from triage.respond.sandbox import Sandbox
 from triage.respond.tools import Reversibility, TargetKind, ToolName
 from triage.schemas.alert import Alert, Severity
+from triage.store.memory import InMemoryAlertStore
 
 READ_TOKEN = "read-token-aaaa"
 APPROVE_TOKEN = "approve-token-bbbb"
@@ -150,6 +152,9 @@ async def wired():  # noqa: ANN201 - a bundle of the app and its stores
         audit=audit,
         executor=Executor(plans, audit, issuer=CapabilityIssuer(secret=SECRET), sandbox=box),
         sandbox=box,
+        # Injected empty rather than left to the lifespan, which would build a
+        # real OpenSearch client and point these tests at whatever is running.
+        alerts=InMemoryAlertStore(),
     )
     with TestClient(app) as client:
         yield client, plans, audit, box
@@ -549,6 +554,67 @@ class TestMetrics:
         body = client.get("/metrics", headers=auth(READ_TOKEN)).json()
         assert "blocked_ips" in body["sandbox"]
 
+    def test_the_dashboard_sections_are_computed_not_constant(self, wired) -> None:
+        """Every headline the brief asks for, derived from the stored records."""
+        client, *_ = wired
+        body = client.get("/metrics", headers=auth(READ_TOKEN)).json()
+
+        assert body["decisions"]["auto_closed_share"] == 0.0  # both needs_action
+        assert body["enrichment"]["degraded_share"] == 0.0
+        assert body["latency"]["samples"] == 0  # the fixture records no latency
+        assert body["cost"]["per_incident_usd"] == 0.0
+        assert body["gate"]["executions_refused"] == 0
+
+    def test_alerts_per_hour_comes_from_the_alert_store(self, wired) -> None:
+        """And is bucketed on the alerts' own clock, not on ingest time.
+
+        Three alerts an hour apart, indexed now: if the rate were measured on
+        ingest time they would all land in one bucket.
+        """
+        client, *_ = wired
+        empty = client.get("/metrics", headers=auth(READ_TOKEN)).json()
+        assert empty["alerts"]["total"] == 0
+        assert empty["alerts"]["mean_per_hour"] is None
+
+        store = client.app.state.alerts
+        base = datetime(2026, 3, 14, 9, 0, tzinfo=UTC)
+        asyncio.run(
+            store.index_alerts(
+                [
+                    Alert(
+                        id=f"metric-a{n}",
+                        ts=base + timedelta(hours=n),
+                        source="sysmon",
+                        rule="noisy",
+                    )
+                    for n in range(3)
+                ]
+            )
+        )
+
+        body = client.get("/metrics", headers=auth(READ_TOKEN)).json()
+        assert body["alerts"]["total"] == 3
+        assert len(body["alerts"]["buckets"]) == 3
+        assert body["alerts"]["span_hours"] == 3
+        assert body["alerts"]["mean_per_hour"] == 1.0
+
+    def test_an_unreachable_alert_store_is_explained(self, wired) -> None:
+        client, *_ = wired
+
+        class Broken:
+            async def hourly_counts(self):  # noqa: ANN202
+                raise ConnectionError("opensearch is not there")
+
+        client.app.state.alerts = Broken()
+        body = client.get("/metrics", headers=auth(READ_TOKEN)).json()
+        assert "ConnectionError" in body["alerts"]["unavailable"]
+
+    def test_no_alert_store_at_all_says_so(self, wired) -> None:
+        client, *_ = wired
+        client.app.state.alerts = None
+        body = client.get("/metrics", headers=auth(READ_TOKEN)).json()
+        assert "no alert store" in body["alerts"]["unavailable"]
+
 
 class TestCors:
     def test_the_console_origin_is_allowed(self, wired) -> None:
@@ -642,7 +708,6 @@ class StubIntel:
 @pytest.fixture
 async def console():  # noqa: ANN201 - the app plus the stores a screen reads
     from triage.assess.models import EvidenceKind, EvidenceRef
-    from triage.store.memory import InMemoryAlertStore
 
     incidents = InMemoryIncidentRepository()
     triage = InMemoryTriageRepository()

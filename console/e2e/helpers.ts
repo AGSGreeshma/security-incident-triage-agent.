@@ -44,8 +44,20 @@ export async function confirm(
   credential: string,
   reason?: string,
 ): Promise<void> {
-  await page.getByTestId(`open-${verb}`).click();
-  await expect(page.getByRole("dialog")).toBeVisible();
+  // The incident page polls, so a re-render can land between the button
+  // becoming visible and the click. Wait for it to be enabled, and retry the
+  // click once if the dialog did not open - observed once in a full run, on
+  // an API that had just restarted, and never reproduced since.
+  const opener = page.getByTestId(`open-${verb}`);
+  await expect(opener).toBeEnabled();
+  await opener.click();
+  const dialog = page.getByRole("dialog");
+  try {
+    await expect(dialog).toBeVisible({ timeout: 3_000 });
+  } catch {
+    await opener.click();
+    await expect(dialog).toBeVisible();
+  }
   if (reason !== undefined) {
     await page.getByTestId("confirm-reason").fill(reason);
   }

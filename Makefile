@@ -6,7 +6,7 @@ ifeq ($(OS),)
 PY := .venv/bin/python
 endif
 
-.PHONY: help setup dataset test lint fmt up up-ui down logs ps replay dry-run verify clean \
+.PHONY: help setup dataset test lint fmt up build up-ui down logs ps replay dry-run verify clean \
 	plan-worker plan-worker-once console console-install console-build console-test console-e2e \
 	migrate migrate-check correlate correlate-dry incidents timeline correlate-worker quality replay-correlate \
         attack fixtures fixtures-check intel-demo intel-demo-fail intel-server \
@@ -19,8 +19,9 @@ help:
 	@echo "dataset   regenerate data/alerts.ndjson + data/ground_truth.json"
 	@echo "test      run pytest"
 	@echo "lint      ruff check"
-	@echo "up        bring up the full stack"
-	@echo "up-ui     ... plus OpenSearch Dashboards"
+	@echo "up        bring up the full stack, console included"
+	@echo "build     rebuild every image, console included"
+	@echo "up-ui     ... plus the Redpanda topic inspector"
 	@echo "down      stop the stack (keeps volumes)"
 	@echo "replay    stream the dataset into Redpanda at 60x"
 	@echo "dry-run   run the local pipeline, send nothing, print stats"
@@ -54,6 +55,16 @@ help:
 	@echo "console-test     the console's component and integration tests"
 	@echo "console-e2e      the Playwright run against the live stack"
 	@echo "worm-probe       is there a store that ENFORCES object lock? exits 1 if not"
+	@echo ""
+	@echo "demo             ONE COMMAND: clean state -> stack -> replay -> triage -> plans"
+	@echo "demo-live        the same, triaging through the gateway (costs money)"
+	@echo "demo-reset       back to clean state (removes volumes; asks first)"
+	@echo "demo-intel-down  failure path: threat intel blocked mid-run"
+	@echo "demo-intel-restore   put it back"
+	@echo "demo-gateway-down    failure path: the LLM gateway unreachable"
+	@echo "demo-gateway-restore put it back"
+	@echo "eval-save        run the eval and save the report under docs/evals"
+	@echo "intel-smoke      one real API lookup, if keys are set; honest if not"
 	@echo "clean     stop the stack and delete its volumes"
 
 setup:
@@ -73,20 +84,28 @@ lint:
 fmt:
 	$(PY) -m ruff format .
 
+# The API, the console and the correlate worker are all behind profiles, so a
+# bare `docker compose up` (or `build`) silently leaves them out. Every target
+# here names them, and so does tools/demo.py.
+COMPOSE = docker compose --profile correlate --profile console
+
 up:
-	docker compose up -d --build
+	$(COMPOSE) up -d --build
+
+build:
+	$(COMPOSE) build
 
 up-ui:
-	docker compose --profile ui up -d --build
+	$(COMPOSE) --profile ui up -d --build
 
 down:
-	docker compose down
+	$(COMPOSE) down
 
 logs:
-	docker compose logs -f --tail=100
+	$(COMPOSE) logs -f --tail=100
 
 ps:
-	docker compose ps
+	$(COMPOSE) ps
 
 replay:
 	$(PY) replay.py --file data/alerts.ndjson --speed 60
@@ -253,6 +272,48 @@ console-e2e:
 # what every store tried so far does. See DECISIONS D64.
 worm-probe:
 	$(PY) tools/probe_object_lock.py --endpoint $(if $(ENDPOINT),$(ENDPOINT),http://localhost:9000)
+
+# ---------------------------------------------------------------------------
+# Milestone 7: the demo, the failure paths, the saved evals.
+# ---------------------------------------------------------------------------
+
+# Clean state, stack up, 58 alerts replayed on the dataset's own clock,
+# everything triaged and planned, then the console URL and the demo
+# credentials. No provider key is needed or printed.
+demo:
+	$(PY) tools/demo.py --log
+
+demo-live:
+	$(PY) tools/demo.py --live --log
+
+# A volume reset, not a row delete: the audit log forbids deletes and a demo
+# is not a reason to grant them. See DECISIONS D84.
+demo-reset:
+	$(PY) tools/demo.py --reset
+
+# Failure paths. Each one is scripted, repeatable, and has a restore.
+demo-intel-down:
+	$(PY) tools/demo_failure.py intel $(if $(INCIDENT),--incident $(INCIDENT),)
+
+demo-intel-restore:
+	$(PY) tools/demo_failure.py intel --restore $(if $(INCIDENT),--incident $(INCIDENT),)
+
+demo-gateway-down:
+	$(PY) tools/demo_failure.py gateway $(if $(INCIDENT),--incident $(INCIDENT),)
+
+demo-gateway-restore:
+	$(PY) tools/demo_failure.py gateway --restore $(if $(INCIDENT),--incident $(INCIDENT),)
+
+# The dashboard quotes the newest report in docs/evals.
+eval-save:
+	$(PY) evals/run.py --quiet --save
+
+eval-save-live:
+	$(PY) evals/run.py --live --quiet --save
+
+# Exits 0 either way: "no keys, not verified" is a result, not a failure.
+intel-smoke:
+	$(PY) tools/intel_smoke.py
 
 clean:
 	docker compose down -v

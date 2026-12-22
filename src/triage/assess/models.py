@@ -151,6 +151,10 @@ class TriageResult(BaseModel):
     #: Provenance.
     model_requested: str = ""
     model_used: str = ""
+    #: The provider model behind the logical name - "openai/gpt-4.1" - when
+    #: the gateway reported one. Empty for the fake model, and for verdicts
+    #: written before this was recorded. See DECISIONS D87.
+    provider_model: str = ""
     used_fallback: bool = False
     attempts: int = 0
     prompt_tokens: int = 0

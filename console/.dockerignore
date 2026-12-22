@@ -1,0 +1,17 @@
+# The build installs its own dependencies and builds its own output.
+node_modules
+.next
+out
+coverage
+playwright-report
+test-results
+.env
+.env.local
+.env.e2e
+e2e
+tests
+scripts
+next-env.d.ts
+tsconfig.tsbuildinfo
+Dockerfile
+.dockerignore

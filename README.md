@@ -6,17 +6,48 @@ confidence **with cited evidence**, and proposes containment as a **dry run**
 that a human must approve. Every step lands in an append-only, hash-chained
 audit log.
 
-> **Status: milestones 1–6 of 7 complete.** Ingest path, alert contract,
-> dataset, replay, the `intel` MCP server, correlation into incidents,
-> LangGraph triage, the containment planner, the approval gate, the simulated
-> executor, the hash-chained audit log, the console API, and now the Next.js
-> analyst console and the planning worker. Dashboards and the deploy are
-> milestone 7. See [Milestone status](#milestone-status).
+> **Status: all 7 milestones complete.** Ingest path, alert contract, dataset,
+> replay, the `intel` MCP server, correlation into incidents, LangGraph triage,
+> the containment planner, the approval gate, the simulated executor, the
+> hash-chained audit log, the console API, the Next.js analyst console, the
+> planning worker, the metrics dashboard, the scripted failure paths, the saved
+> evals and the one-command demo. See [Milestone status](#milestone-status)
+> and [Known limits](#known-limits).
 >
 > **Nothing in this system can act on a real network.** Containment executes
 > against a recording sandbox, and the only route past a dry run is a
 > capability token that only the executor can mint, against an approval bound
 > to the exact plan hash.
+
+---
+
+## Quick start
+
+Nine steps, and the ninth is the whole demo.
+
+```bash
+# 1. Python 3.12, Docker Desktop, ~4 GB free RAM.
+cp .env.example .env            # 2. no key needed for the default demo
+make setup                      # 3. .venv + the package, editable
+make dataset                    # 4. generate data/alerts.ndjson + ground truth
+make test                       # 5. 1595 tests, no network, no stack
+make demo                       # 6. ONE COMMAND: clean state -> console with
+                                #    triaged, planned incidents (~75s warm)
+make eval-save                  # 7. the eval the dashboard quotes
+cd console && npm install        # 8. only if you want the console's own tests
+npm run test && npm run e2e      # 9. 166 component + 20 end-to-end tests
+```
+
+`make demo` prints the console URL and the sign-in credentials when it
+finishes. Open http://127.0.0.1:3001 and sign in with `API_ANALYST_TOKEN`.
+
+The five-minute walkthrough is [`DEMO.md`](DEMO.md); the deck outline is
+[`docs/slides.md`](docs/slides.md).
+
+Everything above runs with **no provider API key**: triage defaults to a
+deterministic fake model and intel to recorded fixtures. `make demo-live` and
+`make eval-save-live` go through the gateway and cost money (about $0.03 for a
+full eval).
 
 ---
 
@@ -112,7 +143,7 @@ docker compose ps
 | Service | URL | Purpose |
 |---|---|---|
 | Redpanda | `localhost:19092` | alert stream (`alerts.raw`) |
-| Redpanda Console | http://localhost:8080 | inspect topics and messages |
+| Redpanda Console | http://localhost:8085 | inspect topics and messages |
 | OpenSearch | http://localhost:9200 | alert + log store |
 | OpenSearch Dashboards | http://localhost:5601 | `--profile ui` only |
 | Postgres | `localhost:5432` | audit log, Langfuse, LiteLLM |
@@ -136,9 +167,13 @@ docker compose ps
 > exports the head hash outside the database, and `verify --checkpoint FILE`
 > compares against it. See [D64](DECISIONS.md).
 
-Langfuse needs a one-time sign-up at http://localhost:3000 to mint a project
-key pair; put those in `.env` as `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`
-and restart `litellm`.
+Langfuse seeds itself on first boot from `LANGFUSE_PUBLIC_KEY` and
+`LANGFUSE_SECRET_KEY` in `.env` (via `LANGFUSE_INIT_*` in the compose file), so
+tracing works on a fresh clone with no clicks in a UI. Sign in at
+http://localhost:3000 with `LANGFUSE_INIT_USER_EMAIL` /
+`LANGFUSE_INIT_USER_PASSWORD` to look at the traces. The seeding only happens
+on an empty volume: change the keys after that and you have to `make clean`
+or rotate them in the Langfuse UI.
 
 ---
 
@@ -984,14 +1019,22 @@ tables carry captions.
 
 ### Screenshots
 
-| Screen | |
-|---|---|
-| Sign-in | [`docs/screenshots/01-login.png`](docs/screenshots/01-login.png) |
-| Incident queue | [`docs/screenshots/02-queue.png`](docs/screenshots/02-queue.png) |
-| Incident detail (timeline, evidence, entities, ATT&CK) | [`docs/screenshots/03-incident.png`](docs/screenshots/03-incident.png) |
-| Containment plan + confirm step | [`docs/screenshots/04-plan-confirm.png`](docs/screenshots/04-plan-confirm.png) |
-| Audit chain, verified | [`docs/screenshots/05-audit-verify.png`](docs/screenshots/05-audit-verify.png) |
-| **Failure state**: the read credential trying to approve | [`docs/screenshots/06-failure-refused.png`](docs/screenshots/06-failure-refused.png) |
+One capture per demo step, numbered in demo order, so the set doubles as the
+fallback if the live run fails. Regenerate with `node scripts/screenshots.mjs`
+from `console/` (it reads `console/.env.e2e`); step 5 is a terminal capture,
+rendered by `scripts/terminal-shot.mjs`.
+
+| Step | Screen | |
+|---|---|---|
+| 1 | Sign-in | [`01-login.png`](docs/screenshots/01-login.png) |
+| 2 | Incident queue | [`02-queue.png`](docs/screenshots/02-queue.png) |
+| 3 | Incident detail: timeline, evidence, entities, ATT&CK | [`03-incident.png`](docs/screenshots/03-incident.png) |
+| 4 | Containment plan and the confirm step, showing the plan hash | [`04-plan-confirm.png`](docs/screenshots/04-plan-confirm.png) |
+| 5 | **Failure path**: threat intel blocked, confidence degraded | [`05-failure-intel.png`](docs/screenshots/05-failure-intel.png) |
+| 6 | **Refusal**: the read credential trying to approve | [`06-failure-refused.png`](docs/screenshots/06-failure-refused.png) |
+| 7 | Audit chain, verified | [`07-audit-verify.png`](docs/screenshots/07-audit-verify.png) |
+| 8 | Metrics | [`08-metrics.png`](docs/screenshots/08-metrics.png) |
+| 9 | The queue with an "enrichment incomplete" badge | [`09-queue-degraded.png`](docs/screenshots/09-queue-degraded.png) |
 
 ### Console tests
 
@@ -1081,13 +1124,18 @@ otherwise would.
 ## Testing
 
 ```bash
-make test          # 1428 tests
-make lint
+make test          # 1595 Python tests, no network, no stack
+make lint          # ruff
+cd console && npx vitest run   # 166 component tests
+cd console && npx tsc --noEmit # the console has no `next lint` on Next 16
+cd console && npx playwright test   # 20 end-to-end, needs the stack up
+                                   # 19 run; the expiry test needs
+                                   # APPROVAL_TTL_MINUTES=1 or it skips
 ```
 
 Priority areas, per the brief: the approval gate (m5), hash-chain verify (m5),
-citation validation (m4) and correlation grouping (m3). What milestone 1
-covers:
+citation validation (m4) and correlation grouping (m3). Every table below is
+Python unless marked otherwise.
 
 | Area | File |
 |---|---|
@@ -1110,6 +1158,42 @@ covers:
 | Timeline order, ambiguity flag, **no free text from `raw`** | `tests/test_correlate_timeline.py` |
 | Incident persistence, migrations, worker, rebuild identity | `tests/test_correlate_repository.py` |
 | Quality vs ground truth, replay-speed distortion | `tests/test_correlate_quality.py` |
+| Gateway routing, fallback chain, `provider_model`, redaction | `tests/test_llm_gateway.py` |
+| Prompt builder: **allow-listed fields only**, no `raw`, no intel free text | `tests/test_assess_prompts.py` |
+| **Citation validation**, one retry, then escalation | `tests/test_assess_validation.py` |
+| Triage graph: severity, confidence penalty, auto-close gate | `tests/test_assess_graph.py` |
+| Enrichment inside triage, degraded sources | `tests/test_assess_enrich.py` |
+| Triage persistence and **which verdict is current** ([D85](DECISIONS.md)) | `tests/test_assess_repository.py` |
+| Triage written into the audit chain | `tests/test_assess_audit.py` |
+| One trace per incident, cost and latency recorded | `tests/test_tracing.py` |
+| Planner: playbook selection, protected assets, plan hash | `tests/test_respond_planner.py` |
+| Dry-run tool surface, typed args, capability token | `tests/test_respond_tools.py` |
+| **The approval gate cannot be bypassed** | `tests/test_respond_approval_gate.py` |
+| Executor worker against the simulated target | `tests/test_respond_worker.py` |
+| **Hash chain**: prev_hash, tamper detection, checkpoints | `tests/test_audit_chain.py` |
+| Append-only enforced by the database (UPDATE/DELETE revoked) | `tests/test_audit_postgres.py` |
+| HTTP surface, auth, refusals, `/metrics` | `tests/test_api.py` |
+| Dashboard arithmetic: percentiles, shares, eval headline | `tests/test_metrics.py` |
+| Eval harness: scoring, report shape, honesty of the caveats | `tests/test_evals.py` |
+
+Console (`console/tests`, Vitest + Testing Library):
+
+| Area | File |
+|---|---|
+| **No `dangerouslySetInnerHTML` anywhere** | `no-raw-html.test.ts` |
+| **Untrusted text renders inert** (XSS strings) | `untrusted-text.test.tsx` |
+| Token never reaches `localStorage`; httpOnly cookie | `session-route.test.ts` |
+| The proxy never forwards the service credential | `proxy-route.test.ts` |
+| Confirm step shows the exact plan hash and targets | `confirm-action.test.tsx` |
+| Severity is never colour alone | `badges.test.tsx` |
+| Queue, incident, plan, audit, metrics screens | `queue/plan-panel/evidence-timeline/audit/metrics.test.tsx` |
+
+End-to-end (`console/e2e`, Playwright, against the running stack):
+
+| Area | File |
+|---|---|
+| Login, queue, incident, confirm, approve, execute, refusals | `flow.spec.ts` |
+| **axe** over every screen, serious/critical fail the run | `accessibility.spec.ts` |
 
 ### Why idempotency gets its own file
 
@@ -1138,8 +1222,19 @@ may already have been triaged. Replaying ten times leaves the store unchanged.
       an append-only chain enforced by a database trigger, `/audit/verify`,
       checkpoint export, and the console API. The S3/object-lock mirror is
       **not verified** — see [D64](DECISIONS.md).
-- [ ] 6 — Next.js analyst console
-- [ ] 7 — Dashboards, live failure-path demo, eval report, deploy, demo script
+- [x] **6 — Next.js analyst console.** Queue, incident detail with resolvable
+      evidence citations, the containment plan with a confirm step showing the
+      full plan hash, the audit viewer with Verify, and the failure states.
+      Untrusted text rendered as text, an httpOnly session cookie, and an
+      allow-listed proxy so the browser never talks to the triage API.
+- [x] **7 — Dashboards, failure-path demo, evals, deploy, rehearsal.**
+      `/metrics` and the console's Metrics page, computed from stored records;
+      `make demo` and `make demo-reset`; two scripted failure paths with
+      restores; saved eval reports under `docs/evals/`; the console running
+      from its container; an axe pass with no serious or critical violations;
+      `DEMO.md`, the slide outline and two clean rehearsals. The S3/object-lock
+      mirror is still **not verified** — see [D64](DECISIONS.md) — and the real
+      threat-intel APIs are still **not verified** — see [D91](DECISIONS.md).
 
 Cut order if time runs short: extra intel sources, then the S3 mirror, then
 dashboards. The approval gate and the audit log are never cut.
@@ -1211,6 +1306,7 @@ src/triage/
     __main__.py             migrate / verify / checkpoint / tail / show
   api/
     app.py                  the console API; approve, reject, execute, audit
+    metrics.py              the dashboard's numbers, computed from records
     security.py             three bearer scopes: read / approve / senior
     __main__.py             uvicorn runner; refuses to start without a token
   tracing.py                Langfuse wrapper; every method swallows its own errors
@@ -1218,6 +1314,7 @@ migrations/0001_incidents.sql  incidents, alerts, entities, techniques, timeline
 migrations/0002_triage.sql     triage results, evidence, validation errors
 migrations/0003_audit.sql      the audit log: REVOKE + trigger + no-fork index
 migrations/0004_respond.sql    plans, actions, approvals, executions
+migrations/0005_provider_model.sql  which provider model actually answered
 evals/run.py                labelled-dataset eval; --live or deterministic fake
 tools/generate_dataset.py   deterministic attack + ground truth
 tools/build_attack_bundle.py  local ATT&CK STIX bundle
@@ -1226,31 +1323,322 @@ tools/intel_demo.py         CLI lookup, with --fail to force a degraded path
 tools/verify_milestone1.py  end-to-end check against the live stack
 tools/correlation_quality.py  precision/recall/ARI vs the ground truth
 tools/probe_object_lock.py  does this store ENFORCE object lock? exits 1 if not
+tools/demo.py               make demo: clean state -> console, in one command
+tools/demo_failure.py       the two failure paths, each with a restore
+tools/intel_smoke.py        one real API lookup; honest when there is no key
+console/                    the Next.js analyst console (see its own section)
 data/                       generated dataset + ATT&CK bundle (committed)
 fixtures/intel/             recorded intel responses (committed)
 docs/plan.md                the plan this is built against
+docs/evals/                 saved eval reports; the dashboard quotes the newest
+docs/rehearsals/            demo transcripts, credentials redacted
+docs/screenshots/           one capture per demo step, numbered in order
+docs/slides.md              the deck outline, with speaker notes
+DEMO.md                     the five-minute script
 DECISIONS.md                choices made where the brief was open
 ```
 
 ---
 
-## Demo script
-
-The full five-minute script lands in milestone 7. What runs today:
+## The demo
 
 ```bash
-docker compose up -d
+make demo          # clean state -> stack -> replay -> triage -> plans -> URL
+make demo-reset    # back to clean state (removes volumes; asks first)
+make demo-live     # the same, triaging through the gateway
+```
+
+`make demo` is one command and does the lot:
+
+1. checks the demo credentials exist in `.env`, generating any that do not;
+2. `docker compose down -v` - clean state, see the note below;
+3. brings the whole stack up, console container included;
+4. waits for OpenSearch, the API and the console to answer;
+5. applies the three migrations;
+6. replays the dataset at 1000x **with `--no-rebase`**;
+7. waits for ingest and correlation to settle;
+8. triages every multi-alert incident;
+9. proposes and dry-runs containment for each one that needs action;
+10. prints the console URL, the demo credentials, and a per-step timing table.
+
+It takes about **70 seconds** on a warm machine. `--log` writes a transcript
+to `docs/rehearsals/`, with the credential lines redacted.
+
+Two back-to-back runs from clean state, no manual fixes in either:
+
+| Step | Rehearsal 1 | Rehearsal 2 |
+|---|---:|---:|
+| reset (`down -v`) | 5.7s | 5.7s |
+| `docker compose up` | 29.2s | 24.4s |
+| services healthy | 1.3s | 0.8s |
+| migrations | 4.9s | 3.0s |
+| replay (53 alerts, 1000x) | 8.2s | 7.8s |
+| ingest and correlate | 1.0s | 1.0s |
+| triage | 9.5s | 6.8s |
+| plan | 16.0s | 16.0s |
+| **total** | **75.8s** | **65.5s** |
+
+Both produced 53 alerts, 9 incidents (3 multi-alert), 3 triaged
+(`auto_close=1 needs_action=2`), 3 audit entries at seq 1-3, and 2 containment
+plans. The gap between the two is image and page cache, not variance in the
+pipeline.
+
+One hiccup, in rehearsal 1: the planning step printed
+`tracing_disabled reason='not configured'` on a run that was tracing
+perfectly well. A module-level sentinel logged it at import time. Fixed
+([D92](DECISIONS.md)) and absent from rehearsal 2.
+
+> **`--rebase` above 1x distorts correlation, so the demo does not use it.**
+> Rebasing shifts the dataset's timestamps onto now so the queue looks live.
+> At any speed above 1x it also compresses the gaps between alerts, and the
+> correlator links on a 30-minute window of *event* time. Rebased at 1000x, an
+> attack spanning an hour arrives inside four seconds and everything links to
+> everything - one incident, 53 alerts, a useless demo. Keep `--no-rebase`, or
+> rebase at `--speed 1`. See [D29](DECISIONS.md).
+
+> **`make demo-reset` removes volumes; it does not delete rows.** The audit log
+> is append-only and the database enforces it: `UPDATE` and `DELETE` are
+> revoked on `audit_log` and a trigger raises on either. A reset that deleted
+> rows would need those rights back, and then the guarantee is a convention
+> rather than a constraint. Clean state is a new volume and a new genesis
+> entry. See [D84](DECISIONS.md).
+
+### The failure paths
+
+Both are scripted, repeatable, and have a restore. Each prints the verdict
+before and after, so a number moves on screen rather than being described.
+
+```bash
+make demo-intel-down        # VirusTotal and AbuseIPDB time out
+make demo-intel-restore
+
+make demo-gateway-down      # the LiteLLM container is stopped
+make demo-gateway-restore
+```
+
+**Intel down** points two sources at a fetcher that always times out and
+bypasses the Redis cache. Everything downstream is the production path: the
+real timeout and retry, the breaker tripping, each record coming back
+`unknown` with its reason. Observed on the rehearsal stack:
+
+```
+  before: needs_action  confidence 0.86  enrichment_complete True
+  after:  needs_human   confidence 0.527 (model said 0.86, penalty 0.333)
+          enrichment_complete False  failed_sources ['abuseipdb', 'virustotal']
+```
+
+The penalty took the incident below the automation threshold, so it went to a
+human. The cache bypass is deliberate and stated: with a warm cache the
+sources can be down for a while and triage never notices, which is the cache
+doing its job. See [D88](DECISIONS.md).
+
+**Gateway down** stops the container, so the model call fails at the socket:
+
+```
+  after:  needs_human  failure gateway_unavailable
+          reason: no model answered (tried triage-primary, triage-fallback)
+```
+
+No containment is planned off a verdict nobody produced.
+
+---
+
+## Metrics and dashboards
+
+```bash
+curl -H "Authorization: Bearer $API_ANALYST_TOKEN" localhost:8080/metrics
+```
+
+…or the console's **Metrics** page. Both carry the same payload:
+
+| Figure | Where it comes from |
+|---|---|
+| alerts per hour | OpenSearch `date_histogram` on `Alert.ts` — the alert's own clock, never ingest time |
+| auto-closed share | triage results, over *triaged* incidents |
+| p95 triage latency | `latency_ms` on stored results, nearest-rank — enrich plus the model call, not wall clock |
+| cost per incident | summed `cost_usd`, divided two ways (per triaged, per incident) |
+| enrichment-degraded share | results with `enrichment_complete = false`, and which source failed |
+| which model answered | the alias and the provider model behind it, plus the fallback count |
+| the approval gate | refusals first, then approvals, rejections and sandbox runs |
+| severity agreement, false-positive rate | the **last saved eval report**, with its provenance |
+
+Two things about that table are worth saying out loud:
+
+- **Nothing is hard-coded.** Every figure is computed from stored records. Where
+  one cannot be computed — no alert store reachable, no eval saved — the
+  payload says so and the page prints the reason, rather than showing a zero
+  that reads like a measurement.
+- **Severity agreement is not live.** It needs labelled ground truth, which is
+  an eval's job. `/metrics` reads the newest report in `docs/evals/` and shows
+  its mode, model and timestamp beside the number. See
+  [D82](DECISIONS.md), [D83](DECISIONS.md).
+- **Shares of incidents count each incident once.** `triage_results` is keyed
+  on `(incident_id, input_digest)`, so re-triaging an incident whose
+  enrichment changed writes a second row rather than overwriting the first.
+  The decision and enrichment shares use each incident's *standing* verdict,
+  so rehearsing the failure path does not permanently worsen the health
+  numbers. Cost, latency and the gateway tally still count every call, because
+  every call was really made. See [D95](DECISIONS.md).
+
+Per-incident traces — spans for enrich, correlate, triage and plan, with cost
+and latency on each — are in Langfuse at http://localhost:3000.
+
+---
+
+## Evals
+
+```bash
+make eval            # deterministic fake model, no network, no cost
+make eval-save       # the same, saved to docs/evals/ (JSON + Markdown)
+make eval-save-live  # through the gateway; needs a provider key
+make eval-degraded   # every intel source forced down
+```
+
+The saved reports in [`docs/evals/`](docs/evals/) are the ones the dashboard
+quotes. Both the latest runs:
+
+| | fake | live (`openai/gpt-4.1`) |
+|---|---|---|
+| incidents scored | 3 | 3 |
+| severity agreement | 100% exact | 67% exact, 100% within one rank |
+| false-positive rate | 0% | 0% |
+| false-negative rate | 0% | 0% |
+| mean time to triage | 0.6s | 4.0s (p95 6.6s) |
+| cost | $0.032 **simulated** | $0.031 real, 12,324 tokens |
+| verdicts without citations | 0 | 0 |
+| model that answered | `fake/triage-primary` | `triage-primary (openai/gpt-4.1)` |
+| used fallback | 0 | 0 |
+
+**Read these as a regression check, not as performance.** The dataset is
+synthetic: about fifty generated alerts, labelled by hand by the same people
+who generated them. Three scored incidents is not a sample anyone should draw
+a rate from, and agreement measured against labels written alongside the data
+is not field accuracy. The one claim worth making is the invariant: nothing
+benign was escalated, nothing real was closed, and no verdict went out without
+citations. Cost in fake mode is the stub pricing its own invented tokens; the
+report says so.
+
+---
+
+## Deploying
+
+The short version: **do not expose this stack publicly.**
+
+```bash
+docker compose --profile console up -d    # API + console + everything they need
+docker compose ps
+```
+
+Everything binds to `127.0.0.1` on purpose, including the topic inspector. The
+API can authorise containment; it is not a thing to put on `0.0.0.0` and think
+about later.
+
+**If you host it anyway:**
+
+- Put the API behind something that authenticates *before* it reaches the API.
+  The bearer tokens are a second line, not a first.
+- `API_APPROVAL_TOKEN` and `API_SENIOR_TOKEN` belong only to people. The
+  console never holds them: they are typed per action and not stored.
+- `CAPABILITY_SECRET` never leaves the API process. It signs execution tokens;
+  anything holding it can mint one.
+- Terminate TLS in front of the console. The session cookie is `Secure` in
+  production, so it will not be set over plain HTTP.
+- Set `API_CORS_ORIGINS` to the console's real origin, nothing wider.
+
+**The console on Vercel** works only if the API is reachable from Vercel's
+network, which for a locally-hosted API it is not. The console talks to the API
+server-side via `TRIAGE_API_URL`, so that URL has to resolve from wherever the
+console runs. If the API stays local, keep the console local too: the compose
+`console` profile runs it from its own container, which is how the e2e suite and
+the accessibility run exercise it.
+
+A public console in front of a local API would need a tunnel to the API, and a
+tunnel to an approval endpoint is exactly the thing not to build in a hurry.
+
+---
+
+<a name="known-limits"></a>
+
+## Known limits
+
+Read this section before believing anything else in this README.
+
+- **The dataset is synthetic.** `tools/generate_dataset.py` writes the alerts
+  *and* the ground truth. Agreement measured against labels written alongside
+  the data is not field accuracy, and three scored incidents is not a sample.
+- **The intel fixtures were written by hand**, from the published response
+  shapes — not recorded from real APIs. `make intel-smoke` calls the real APIs
+  and checks the parsers field by field, and on this machine it reports **NOT
+  VERIFIED**, because no threat-intel key is configured. Until it passes,
+  treat every enrichment result as coming from a plausible invention. See
+  [D91](DECISIONS.md).
+- **There is no object-lock mirror.** No store that actually *enforces* object
+  lock could be pulled, and a mock that accepts the API and then permits a
+  delete is not WORM. The lighter control — an exported head hash, compared on
+  verify — stands in. See [D64](DECISIONS.md).
+- **The executor is simulated.** Every containment action runs against a
+  sandbox that records what it was asked to do. Nothing in this repository can
+  touch a network, by construction, and no part of it has been tested against
+  one.
+- **Confidence is the model's own number**, reduced by a fixed penalty when
+  enrichment is incomplete. It is not calibrated against outcomes, because
+  there are no outcomes. Treat it as the model's hedging, made visible.
+- **Triage is still a CLI pass**, not a stream worker. The planner runs as a
+  worker; triage runs when `make demo` or a human runs it.
+- **The audit checkpoint lives in the same database by default.** A checkpoint
+  stored only there cannot prove the tail was not cut; export it with
+  `python -m triage.audit checkpoint --out FILE` and keep the file elsewhere.
+- **One severity disagreement in the live eval**, and it is an over-call: a
+  `high` incident came back `critical`. Over-calling costs an analyst's time;
+  the opposite costs more. No under-calls were observed, on three incidents.
+- **Langfuse is seeded from `.env` on first boot only.** `LANGFUSE_INIT_*` in
+  the compose file creates the project and the key pair on an empty volume. If
+  you change the keys later, the running Langfuse does not know them: rotate
+  them in its UI or `make clean` and start over.
+- **The p95 triage latency on the dashboard is not wall clock.** It is the
+  agent's own work, enrichment plus the model call, and against the
+  deterministic fake model that is about a millisecond. The figure anyone
+  actually wants is the eval report's mean seconds to triage (3.98s live).
+  The tile says so. See [D93](DECISIONS.md).
+- **The approval-expiry end-to-end test skips by default.** It needs the API
+  started with `APPROVAL_TTL_MINUTES=1`; against the default 15 it would make
+  the suite wait a quarter of an hour, so it skips with that reason printed.
+  19 of the 20 end-to-end tests run on a default stack.
+- **`next dev` does not hydrate** on Windows with Node 24 and Next 16.5.3.
+  Everything is run from a production build, which is what the container does
+  anyway. See [D79](DECISIONS.md).
+
+---
+
+## How this maps to the rubric
+
+| Criterion | Where to look |
+|---|---|
+| **Reliability** | Failures are values, not exceptions: intel degrades to `unknown` with a reason and a confidence penalty ([D88](DECISIONS.md)); a model that cannot answer routes to `needs_human` with the reason written down; a verdict without valid citations is retried once then escalated. The approval gate is enforced by a partial UNIQUE index and a capability token, with a test that it cannot be bypassed. The audit chain is append-only at the database level — `UPDATE` and `DELETE` revoked, plus a trigger. 1595 Python tests, 166 console tests, 20 end-to-end against the live stack. |
+| **Architecture** | One egress point for models (the LiteLLM gateway; no provider SDK in the codebase). Untrusted data — alert fields, log text, intel responses — is parsed into typed fields and never reaches a prompt. Enrichment is an MCP server over stdio. The console cannot authorise anything: the browser talks to an allow-listed proxy, the proxy talks to the API, and the API decides. Every ambiguous call is written down in [`DECISIONS.md`](DECISIONS.md), 91 of them. |
+| **Observability and gateway use** | One Langfuse trace per incident, spans for enrich / correlate / triage / plan, cost and latency on each, scores pushed from the eval onto the same trace as the run they describe. The gateway's own `success_callback` traces every call underneath, so nothing reaches a provider untraced. `/metrics` computes the dashboard from stored records, and names the provider model behind the alias ([D87](DECISIONS.md)). |
+| **UI** | Five screens at 1280px: queue, incident, plan, audit, metrics, plus the failure states. Untrusted text is rendered as text — no `dangerouslySetInnerHTML`, no markdown renderer in the dependency tree, and a test that greps the source for both. Every state-changing button opens a confirm step showing the full 64-character plan hash and every target. No button is ever disabled on an authorization guess. Severity carries a glyph and a word, never colour alone. axe reports no serious or critical violations on any screen ([D86](DECISIONS.md)). |
+| **Presentation** | [`DEMO.md`](DEMO.md) — a five-minute script with the exact commands and the expected output at each step, a what-if table, and a screenshot fallback for every step. [`docs/slides.md`](docs/slides.md) — seven slides with speaker notes. Two clean rehearsals in [`docs/rehearsals/`](docs/rehearsals/). |
+| **Impact** | 53 alerts collapse into 9 incidents, 3 worth opening. One is closed automatically with a written reason. The two that matter arrive with a timeline, cited evidence, a severity, and a containment plan already dry-run — and nothing happens to any of it until a human with a different credential approves that exact plan. The honest framing is in [Known limits](#known-limits): this is a working argument about what it would take to trust such a system, demonstrated end to end on synthetic data. |
+
+---
+
+## Running it by hand
+
+`make demo` is the short way. The long way, for when something needs picking
+apart:
+
+```bash
+docker compose --profile correlate --profile console up -d
 python -m triage.correlate migrate                       # one-time schema
+python -m triage.assess migrate && python -m triage.audit migrate
 python replay.py --file data/alerts.ndjson --speed 1000 --no-rebase
 python tools/verify_milestone1.py                        # prove ingest landed
-python -m triage.correlate rebuild                       # alerts -> incidents
 python -m triage.correlate show                          # the attack timeline
 python tools/correlation_quality.py                      # score the grouping
 
-# milestone 4-5: triage, then containment behind the approval gate
-python -m triage.assess migrate && python -m triage.audit migrate
-python -m triage.assess run --live                       # verdicts with citations
-python -m triage.respond plan --all --live               # plans + dry runs
+python -m triage.assess run --multi-only                 # verdicts with citations
+python -m triage.respond worker --once                   # plans + dry runs
 python -m triage.respond execute INC-...                 # REFUSED: no approval
 python -m triage.respond approve INC-... --approver analyst:you@gamma.local
 python -m triage.respond execute INC-...                 # runs, in the sandbox

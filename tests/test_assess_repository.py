@@ -333,3 +333,54 @@ class TestMigrationShape:
         sql = (REPO_ROOT / "migrations" / "0002_triage.sql").read_text(encoding="utf-8")
         assert "CREATE TABLE IF NOT EXISTS triage_evidence" in sql
         assert "jsonb" not in sql.lower()
+
+
+class TestTheCurrentVerdictAfterARestore:
+    """Re-triaging an incident whose enrichment recovered.
+
+    The degraded run has its own input digest, so it gets its own row. The
+    recovered run writes the *earlier* digest again, updating a row that was
+    created first. Ordering history by row id - or by created_at, which an
+    upsert deliberately does not move - would leave the console showing the
+    degraded verdict after the outage was over. See DECISIONS D85.
+    """
+
+    async def test_the_restored_verdict_is_the_latest(self) -> None:
+        repo = InMemoryTriageRepository()
+        healthy = result(digest="a" * 32, severity=Severity.CRITICAL)
+        degraded = result(digest="b" * 32, severity=Severity.HIGH)
+
+        await repo.save(healthy)
+        await repo.save(degraded)
+        assert (await repo.latest_for("INC-1")).severity is Severity.HIGH
+
+        # Intel comes back: the same input digest as the first run.
+        await repo.save(healthy)
+        latest = await repo.latest_for("INC-1")
+        assert latest is not None
+        assert latest.severity is Severity.CRITICAL
+
+    async def test_the_restore_does_not_add_a_row(self) -> None:
+        repo = InMemoryTriageRepository()
+        await repo.save(result(digest="a" * 32))
+        await repo.save(result(digest="b" * 32))
+        await repo.save(result(digest="a" * 32))
+        assert await repo.count() == 2
+
+    async def test_history_still_shows_both(self) -> None:
+        """The degraded verdict is not erased; it stops being the current one."""
+        repo = InMemoryTriageRepository()
+        await repo.save(result(digest="a" * 32, severity=Severity.CRITICAL))
+        await repo.save(result(digest="b" * 32, severity=Severity.HIGH))
+        await repo.save(result(digest="a" * 32, severity=Severity.CRITICAL))
+        history = await repo.history("INC-1")
+        assert [r.severity for r in history] == [Severity.CRITICAL, Severity.HIGH]
+
+    async def test_list_results_leads_with_the_most_recent_write(self) -> None:
+        repo = InMemoryTriageRepository()
+        await repo.save(result(incident_id="INC-1", digest="a" * 32))
+        await repo.save(result(incident_id="INC-2", digest="c" * 32))
+        await repo.save(result(incident_id="INC-1", digest="a" * 32, severity=Severity.LOW))
+        rows = await repo.list_results()
+        assert rows[0].incident_id == "INC-1"
+        assert rows[0].severity is Severity.LOW

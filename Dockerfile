@@ -16,6 +16,9 @@ RUN pip install --no-cache-dir .
 COPY replay.py ./
 COPY tools ./tools
 COPY data ./data
+# Recorded intel responses. The API resolves evidence citations against what
+# enrichment cached; without these a citation in the console cannot be opened.
+COPY fixtures ./fixtures
 
 # Non-root: the worker needs no write access to anything it ships with.
 RUN useradd --create-home --uid 10001 triage && chown -R triage:triage /app

@@ -451,3 +451,60 @@ class TestFromSettings:
 
         monkeypatch.setenv("TRIAGE_TRACING", "0")
         assert Tracer.from_settings(S()).enabled is False
+
+
+class TestTheDisabledNoticeIsAboutThisRun:
+    """Importing the module must not claim tracing is off.
+
+    ``NULL_TRACER`` is built when the module loads, so it used to log
+    ``tracing_disabled`` on every run that imported tracing at all -
+    including runs that then sent traces to Langfuse. An operator reading the
+    demo output saw a line saying tracing was not configured while it was.
+    The notice now belongs to a tracer somebody asked for.
+
+    These swap the module's logger rather than capture a stream: structlog
+    holds the stream it was configured with, so neither ``capsys`` nor
+    ``capfd`` sees it once the suite has configured logging.
+    """
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, Any]]] = []
+
+        def info(self, event: str, **fields: Any) -> None:
+            self.events.append((event, fields))
+
+        def warning(self, event: str, **fields: Any) -> None:
+            self.events.append((event, fields))
+
+        def debug(self, event: str, **fields: Any) -> None:
+            self.events.append((event, fields))
+
+        @property
+        def names(self) -> list[str]:
+            return [name for name, _ in self.events]
+
+    def test_the_null_sentinel_says_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """What the module does at import time, re-enacted exactly."""
+        import triage.tracing as module
+
+        recorder = self.Recorder()
+        monkeypatch.setattr(module, "log", recorder)
+        sentinel = module.Tracer(enabled=False, announce=False)
+        assert sentinel.enabled is False
+        assert recorder.names == []
+
+    def test_a_tracer_somebody_asked_for_still_says_so(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import triage.tracing as module
+
+        recorder = self.Recorder()
+        monkeypatch.setattr(module, "log", recorder)
+        tracer = module.Tracer(public_key="", secret_key="", host="")
+        assert tracer.enabled is False
+        assert recorder.names == ["tracing_disabled"]
+        assert recorder.events[0][1] == {"reason": "not configured"}
+
+    def test_the_sentinel_is_still_disabled(self) -> None:
+        assert NULL_TRACER.enabled is False

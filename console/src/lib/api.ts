@@ -11,6 +11,7 @@
  */
 
 import { APPROVAL_HEADER } from "@/lib/session";
+import type { Metrics } from "@/lib/types";
 
 export interface ApiFailure {
   ok: false;
@@ -132,7 +133,7 @@ export const api = {
     return call<unknown>(`audit?${query.toString()}`);
   },
   verify: () => call<unknown>("audit/verify"),
-  metrics: () => call<unknown>("metrics"),
+  metrics: () => call<Metrics>("metrics"),
 };
 
 export async function signOut(): Promise<void> {

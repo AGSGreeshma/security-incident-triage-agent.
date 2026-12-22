@@ -38,6 +38,7 @@ import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +149,12 @@ class Case:
 class EvalReport:
     mode: str
     model: str
+    #: fixture | live | degraded - which intel the run had, because a
+    #: confidence number means something different under each.
+    intel: str = "fixture"
+    generated_at: str = field(
+        default_factory=lambda: datetime.now(tz=UTC).isoformat()
+    )
     cases: list[Case] = field(default_factory=list)
     unmatched_incidents: list[str] = field(default_factory=list)
     unlabelled: list[str] = field(default_factory=list)
@@ -210,6 +217,30 @@ class EvalReport:
         return round(statistics.fmean(c.result.confidence for c in self.cases), 4)
 
     @property
+    def models_answered(self) -> dict[str, int]:
+        """Which model actually replied, by name.
+
+        ``model`` above is what was asked for. When the two differ the
+        gateway routed elsewhere, and a report that only prints the request
+        would claim a result the requested model never produced.
+        """
+        answered: dict[str, int] = {}
+        for case in self.cases:
+            alias = case.result.model_used or case.result.model_requested or "unknown"
+            provider = case.result.provider_model
+            name = f"{alias} ({provider})" if provider else alias
+            answered[name] = answered.get(name, 0) + 1
+        return dict(sorted(answered.items()))
+
+    @property
+    def used_fallback(self) -> int:
+        return sum(1 for c in self.cases if c.result.used_fallback)
+
+    @property
+    def degraded_cases(self) -> int:
+        return sum(1 for c in self.cases if not c.result.enrichment_complete)
+
+    @property
     def uncited(self) -> int:
         """Verdicts with no evidence. Must be zero: the validator forbids it."""
         return sum(1 for c in self.cases if not c.result.evidence)
@@ -235,6 +266,18 @@ class EvalReport:
         return {
             "mode": self.mode,
             "model": self.model,
+            "intel": self.intel,
+            "generated_at": self.generated_at,
+            "models_answered": self.models_answered,
+            "used_fallback": self.used_fallback,
+            "enrichment_degraded_cases": self.degraded_cases,
+            "dataset": (
+                "Synthetic: 50-odd generated alerts with hand-written labels. "
+                "These are dataset numbers, not field performance."
+            ),
+            # In fake mode the stub prices its own invented tokens. Reporting
+            # that as spend would be a lie by omission.
+            "cost_is_simulated": self.mode == "fake",
             "incidents_scored": len(self.cases),
             "severity_agreement": self.severity_agreement,
             "severity_within_one": self.severity_within_one,
@@ -335,6 +378,13 @@ async def evaluate(args: argparse.Namespace) -> EvalReport:
     report = EvalReport(
         mode="live" if args.live else "fake",
         model=config.model,
+        intel=(
+            "degraded"
+            if args.degrade_intel
+            else "none"
+            if args.no_enrich
+            else settings.intel_mode
+        ),
         unmatched_incidents=unmatched,
         unlabelled=sorted(
             inc.id for inc in incidents if inc.id not in labelled_ids and len(inc.alert_ids) > 1
@@ -396,6 +446,15 @@ async def evaluate(args: argparse.Namespace) -> EvalReport:
     return report
 
 
+def _answered(report: EvalReport) -> str:
+    """The model that actually replied, and whether the gateway fell back."""
+    if not report.models_answered:
+        return "nothing ran"
+    parts = [f"{name} x{count}" for name, count in report.models_answered.items()]
+    suffix = f"  (fallback used: {report.used_fallback})" if report.used_fallback else ""
+    return ", ".join(parts) + suffix
+
+
 def render(report: EvalReport) -> str:
     lines = [
         "=" * 78,
@@ -411,9 +470,13 @@ def render(report: EvalReport) -> str:
         f"(real incident closed)",
         f"  mean time to triage:    {report.mean_seconds:.3f}s   (p95 {report.p95_seconds:.3f}s)",
         f"  total cost:             ${report.total_cost:.6f}  "
-        f"({report.total_tokens} tokens)",
+        f"({report.total_tokens} tokens)"
+        + ("   SIMULATED - the fake model prices its own tokens" if report.mode == "fake" else ""),
         f"  mean confidence:        {report.mean_confidence:.2f}",
         f"  verdicts uncited:       {report.uncited}",
+        f"  answered by:            {_answered(report)}",
+        f"  enrichment:             {report.intel}"
+        f"  ({report.degraded_cases} of {len(report.cases)} incomplete)",
         "",
         "-" * 78,
         f"  {'ground truth':<14} {'expected':<9} {'produced':<9} {'decision':<13} "
@@ -461,6 +524,89 @@ def render(report: EvalReport) -> str:
     return "\n".join(lines)
 
 
+def markdown(report: EvalReport) -> str:
+    """The report a reader opens, rather than the one a dashboard parses."""
+    d = report.to_dict()
+    pct = lambda v: f"{v:.1%}"  # noqa: E731 - local formatting shorthand
+    lines = [
+        f"# Triage eval - {report.mode} mode",
+        "",
+        f"Run at {report.generated_at}.",
+        "",
+        "| | |",
+        "|---|---|",
+        f"| mode | {report.mode} |",
+        f"| model requested | `{report.model}` |",
+        f"| model that answered | {_answered(report)} |",
+        f"| enrichment | {report.intel} "
+        f"({report.degraded_cases} of {len(report.cases)} incomplete) |",
+        f"| incidents scored | {len(report.cases)} |",
+        f"| severity agreement | {pct(report.severity_agreement)} (exact) |",
+        f"| severity within one rank | {pct(report.severity_within_one)} |",
+        f"| false-positive rate | {pct(report.false_positive_rate)} |",
+        f"| false-negative rate | {pct(report.false_negative_rate)} |",
+        f"| mean time to triage | {report.mean_seconds:.3f}s (p95 {report.p95_seconds:.3f}s) |",
+        f"| cost | ${report.total_cost:.6f} over {report.total_tokens} tokens"
+        + (" **(simulated)**" if d["cost_is_simulated"] else "")
+        + " |",
+        f"| verdicts without citations | {report.uncited} |",
+        f"| result | {"PASS" if report.passed else "FAIL"} |",
+        "",
+        "## Per incident",
+        "",
+        "| ground truth | expected | produced | decision | confidence | citations | match |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for case in report.cases:
+        mark = "exact" if case.severity_exact else f"{case.severity_gap:+d}"
+        if case.false_positive:
+            mark = "**FALSE POSITIVE**"
+        elif case.false_negative:
+            mark = "**FALSE NEGATIVE**"
+        lines.append(
+            f"| {case.gt_id} | {case.expected_severity.value} | "
+            f"{case.result.severity.value} | {case.result.decision.value} | "
+            f"{case.result.confidence:.2f} | {len(case.result.evidence)} | {mark} |"
+        )
+    lines += [
+        "",
+        "## What these numbers are not",
+        "",
+        "The dataset is synthetic: about fifty generated alerts, labelled by",
+        "hand by the people who generated them. Agreement measured against",
+        "labels written alongside the data is not field accuracy, and three or",
+        "four scored incidents is not a sample anyone should draw a rate from.",
+        "Read these as a regression check - the thing that tells you a change",
+        "broke triage - and not as evidence the system works on real traffic.",
+        "",
+    ]
+    if d["cost_is_simulated"]:
+        lines += [
+            "Cost in fake mode is the stub pricing its own invented tokens. It",
+            "exercises the accounting path; no money was spent.",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def save_report(report: EvalReport, directory: Path) -> tuple[Path, Path]:
+    """Write the machine report and the readable one, side by side.
+
+    The filename carries the mode and the time, so a live run never quietly
+    overwrites a fake one and the dashboard's "latest" is unambiguous.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
+    stem = f"{report.mode}-{stamp}"
+    json_path = directory / f"{stem}.json"
+    md_path = directory / f"{stem}.md"
+    json_path.write_text(
+        json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    md_path.write_text(markdown(report), encoding="utf-8")
+    return json_path, md_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--alerts", default=str(DEFAULT_ALERTS))
@@ -479,6 +625,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="force every intel source to fail, to exercise the confidence penalty",
     )
     parser.add_argument("--json", action="store_true", help="machine-readable report")
+    parser.add_argument(
+        "--save",
+        nargs="?",
+        const=str(REPO_ROOT / "docs" / "evals"),
+        help="write the report (JSON and Markdown) to this directory",
+    )
     parser.add_argument("--quiet", action="store_true", help="suppress triage logging")
     return parser
 
@@ -491,6 +643,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     else:
         print(render(report))
+    if args.save:
+        json_path, md_path = save_report(report, Path(args.save))
+        if not args.json:
+            print(f"  saved: {json_path}")
+            print(f"         {md_path}")
+            print()
     return 0 if report.passed else 1
 
 

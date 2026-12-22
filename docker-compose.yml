@@ -72,7 +72,9 @@ services:
     environment:
       KAFKA_BROKERS: redpanda:9092
     ports:
-      - "8080:8080"
+      # 8085, not 8080: the triage API owns 8080 and a developer convenience
+      # does not get to take the port the demo tells people to open.
+      - "127.0.0.1:${REDPANDA_CONSOLE_PORT:-8085}:8080"
     logging: *default-logging
 
   # ----------------------------------------------------------- alert store
@@ -356,6 +358,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      opensearch:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-triage}:${POSTGRES_PASSWORD:-triage-local-dev}@postgres:5432/${POSTGRES_DB:-triage}
       CAPABILITY_SECRET: ${CAPABILITY_SECRET:-}
@@ -369,7 +373,22 @@ services:
       API_ANALYST_IDENTITY: ${API_ANALYST_IDENTITY:-analyst:console@gamma.local}
       API_SENIOR_IDENTITY: ${API_SENIOR_IDENTITY:-analyst:senior@gamma.local}
       API_CORS_ORIGINS: ${API_CORS_ORIGINS:-http://localhost:3001,http://127.0.0.1:3001}
+      OPENSEARCH_URL: http://opensearch:9200
+      OPENSEARCH_ALERTS_INDEX: ${OPENSEARCH_ALERTS_INDEX:-alerts}
+      REDIS_URL: redis://redis:6379/0
+      LITELLM_BASE_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_URL: ${LANGFUSE_PUBLIC_URL:-http://localhost:3000}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      ATTACK_STIX_PATH: /app/data/attack/enterprise-attack.json
+      EVAL_REPORT_DIR: /app/docs/evals
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      # Read-only, and the only thing the API reads off the host. Eval reports
+      # are written by `make eval-save`; the dashboard quotes the latest one.
+      - ./docs/evals:/app/docs/evals:ro
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     healthcheck:

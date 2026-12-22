@@ -39,12 +39,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 
+from triage.api.metrics import build_metrics, latest_eval
 from triage.api.security import ApproveCaller, ReadCaller, cors_origins
 from triage.assess.repository import TriageRepository, triage_repository_for
 from triage.audit.models import Checkpoint, EventKind
@@ -70,7 +70,7 @@ from triage.respond.repository import PlanRepository, RepositoryError, plan_repo
 from triage.respond.sandbox import Sandbox
 from triage.respond.worker import PlanningService
 from triage.schemas.alert import Alert
-from triage.store.base import AlertStore
+from triage.store.base import AlertStore, HourBucket
 from triage.store.opensearch import OpenSearchAlertStore
 from triage.tracing import Tracer
 
@@ -802,53 +802,57 @@ def _register(app: FastAPI) -> None:  # noqa: C901 - one function, one route eac
         request: Request,
         caller: ReadCaller,
     ) -> dict[str, Any]:
-        """Counts an analyst would want on a dashboard.
+        """The dashboard's numbers, computed from stored records.
 
-        Refusals are first, not last: a response system whose approval gate
-        never refuses anything is one worth looking at.
+        Nothing here is a constant. Where a figure cannot be computed - no
+        alert store reachable, no eval saved - the payload says so instead of
+        showing a zero that reads like a measurement.
         """
+        settings: Settings = request.app.state.settings
         triage_repo: TriageRepository = request.app.state.triage
         audit: AuditLog = request.app.state.audit
         results = await triage_repo.list_results(limit=500)
         incidents = await request.app.state.incidents.list_incidents(limit=500)
 
-        refusals = 0
-        approvals = 0
-        executions = 0
-        for entry in await audit.entries(limit=1000):
-            if entry.kind is EventKind.EXECUTION_REFUSED:
-                refusals += 1
-            elif entry.kind is EventKind.APPROVAL_GRANTED:
-                approvals += 1
-            elif entry.kind in (
-                EventKind.EXECUTION_COMPLETED,
-                EventKind.EXECUTION_FAILED,
-            ):
-                executions += 1
-
-        by_decision: dict[str, int] = {}
-        by_severity: dict[str, int] = {}
+        severity_counts: dict[str, int] = {}
         for result in results:
-            by_decision[result.decision.value] = by_decision.get(result.decision.value, 0) + 1
-            by_severity[result.severity.value] = by_severity.get(result.severity.value, 0) + 1
+            key = result.severity.value
+            severity_counts[key] = severity_counts.get(key, 0) + 1
+
+        buckets: list[HourBucket] | None = None
+        unavailable: str | None = None
+        store: AlertStore | None = request.app.state.alerts
+        if store is None:
+            unavailable = "no alert store is configured on this API"
+        else:
+            try:
+                buckets = list(await store.hourly_counts())
+            except Exception as exc:  # noqa: BLE001 - a dashboard must not 500
+                unavailable = f"the alert store did not answer: {type(exc).__name__}"
+                log.warning("metrics_alert_buckets_failed", error=str(exc))
 
         verification = await audit.verify(checkpoint=await audit.latest_checkpoint())
-        return {
-            "generated_at": datetime.now(tz=UTC).isoformat(),
-            "incidents": len(incidents),
-            "triaged": len(results),
-            "by_decision": by_decision,
-            "by_severity": by_severity,
-            "triage_cost_usd": round(sum(r.cost_usd for r in results), 6),
-            "triage_tokens": sum(r.prompt_tokens + r.completion_tokens for r in results),
-            "needs_human": by_decision.get("needs_human", 0),
-            "approvals_granted": approvals,
-            "executions_refused": refusals,
-            "executions_run": executions,
-            "audit_entries": await audit.count(),
-            "audit_intact": verification.ok,
-            "sandbox": request.app.state.sandbox.state.snapshot(),
-        }
+        return build_metrics(
+            results=results,
+            incident_count=len(incidents),
+            severity_counts=severity_counts,
+            buckets=buckets,
+            buckets_unavailable=unavailable,
+            audit_entries=await audit.entries(limit=1000),
+            audit_count=await audit.count(),
+            audit_intact=verification.ok,
+            sandbox=request.app.state.sandbox.state.snapshot(),
+            evaluation=latest_eval(settings.eval_report_dir),
+            tracing={
+                # The host only. Langfuse keys are secrets and never leave
+                # the server, let alone reach a browser.
+                "configured": bool(
+                    settings.langfuse_public_key and settings.langfuse_secret_key
+                ),
+                # The browser-reachable URL, not the one the API dials.
+                "host": settings.langfuse_public_url or settings.langfuse_host or None,
+            },
+        )
 
 
 app_factory = create_app

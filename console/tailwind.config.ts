@@ -17,8 +17,13 @@ const config: Config = {
           800: "#1c2533",
           700: "#273243",
           600: "#3a4760",
-          500: "#5a6981",
-          400: "#8694a8",
+          // 500 and 400 were a stop darker until an axe pass: as body text on
+          // ink-950 they measured 3.4:1 and 6.2:1, and the quiet one failed
+          // WCAG AA. They now measure 5.7:1 and 8.3:1, and 4.6:1 at the worst
+          // pairing in use (on ink-800). The step between them is preserved,
+          // so "quiet" still reads as quiet. See DECISIONS D86.
+          500: "#7d8da6",
+          400: "#9eabbf",
           300: "#b3bece",
           200: "#d6dde7",
           100: "#eef2f7",

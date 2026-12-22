@@ -163,11 +163,16 @@ test.describe.serial("the approval gate", () => {
   test("the read credential cannot approve", async ({ page }) => {
     await signIn(page);
     await openIncident(page, INCIDENT_A);
+    // What matters is that the refusal creates nothing - not that the
+    // incident happened to start with no approval on it. An earlier run may
+    // have left one, and a test that only passes from a clean slate would be
+    // testing the slate.
+    const before = await page.getByTestId("approval-live").count();
+
     await confirm(page, "approve", ANALYST_TOKEN);
     await expect(page.getByText("the server refused this action")).toBeVisible();
     await expect(page.getByText(/separate analyst credential/)).toBeVisible();
-    // Refused means refused: no approval came into being.
-    await expect(page.getByTestId("approval-live")).toHaveCount(0);
+    await expect(page.getByTestId("approval-live")).toHaveCount(before);
   });
 
   test("a protected asset needs a senior credential", async ({ page }) => {
@@ -185,6 +190,14 @@ test.describe.serial("the approval gate", () => {
   test("execution without an approval is refused", async ({ page }) => {
     await signIn(page);
     await openIncident(page, INCIDENT_A);
+
+    // An approval left over from an earlier run is single-use: spend it, so
+    // that what the next execute meets is the gate and not the slate.
+    if ((await page.getByTestId("approval-live").count()) > 0) {
+      await confirm(page, "execute", await credentialFor(page));
+      await expect(page.getByTestId("approval-live")).toHaveCount(0);
+    }
+
     await confirm(page, "execute", await credentialFor(page));
     await expect(page.getByText(/the server refused this action/)).toBeVisible();
     await expect(page.getByTestId("execution-row").first()).toContainText("refused");
@@ -198,6 +211,18 @@ test.describe.serial("the approval gate", () => {
     await confirm(page, "approve", await credentialFor(page));
     await expect(page.getByTestId("approval-live")).toBeVisible();
     await expect(page.getByTestId("countdown")).toContainText(/left/);
+
+    // Watching a 15-minute window close is not a test, it is a wait. The API
+    // has to be started with APPROVAL_TTL_MINUTES=1 for this one; if it was
+    // not, say so rather than failing on something that is configured, not
+    // broken.
+    const remaining = (await page.getByTestId("countdown").textContent()) ?? "";
+    const [minutes = "0"] = remaining.split(":");
+    test.skip(
+      Number(minutes) > 2,
+      `the approval window is ${remaining.trim()}: restart the API with ` +
+        "APPROVAL_TTL_MINUTES=1 to exercise expiry",
+    );
 
     // The console counts down and, at zero, reloads from the server rather
     // than deciding for itself that the approval is gone. Both halves are
@@ -214,10 +239,17 @@ test.describe.serial("the approval gate", () => {
       )
       .toBe(true);
 
-    // And the server refuses, which is the part that matters.
+    // And the server refuses, which is the part that matters. Which refusal
+    // it gives depends on what else is on this plan's history - an approval
+    // an earlier test spent is also a reason to refuse - so the assertion is
+    // that no usable approval was found and nothing ran, not which sentence
+    // came back.
     await confirm(page, "execute", await credentialFor(page));
     await expect(page.getByTestId("refusal").first()).toBeVisible();
-    await expect(page.getByTestId("refusal").first()).toContainText(/expired|no approval exists/);
+    await expect(page.getByTestId("refusal").first()).toContainText(
+      /expired|no approval exists|already used/,
+    );
+    await expect(page.getByTestId("execution-row").first()).toContainText("refused");
   });
 
   test("approve, then execute, then verify the chain", async ({ page }) => {

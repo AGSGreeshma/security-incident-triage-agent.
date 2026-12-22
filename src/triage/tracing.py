@@ -162,12 +162,18 @@ class Tracer:
         *,
         enabled: bool = True,
         release: str | None = None,
+        announce: bool = True,
     ) -> None:
         self.host = host
         self._client: Any = None
         self.enabled = False
         if not (enabled and public_key and secret_key and host):
-            log.info("tracing_disabled", reason="not configured")
+            # Only say so when somebody actually wanted a tracer. The null
+            # sentinel below is built at import time, and announcing it there
+            # printed "tracing_disabled" on runs that went on to trace
+            # perfectly well - a log line that contradicts the traces.
+            if announce:
+                log.info("tracing_disabled", reason="not configured")
             return
         try:
             from langfuse import Langfuse
@@ -245,4 +251,4 @@ def _truthy(value: str) -> bool:
 
 
 #: A tracer that does nothing, for tests and offline runs.
-NULL_TRACER = Tracer(enabled=False)
+NULL_TRACER = Tracer(enabled=False, announce=False)

@@ -1405,6 +1405,212 @@ credential it needs is absent, and `signIn` asserts the token is non-empty
 before it touches the page.
 
 
+## Milestone 7 - dashboards, the demo, and the last of the honesty
+
+### D82 - Alerts per hour is on the alerts' own clock
+
+The obvious reading of "alerts per hour" is arrivals per wall-clock hour. In
+this system that number measures the replay speed knob and nothing else: the
+demo replays a one-hour attack at 1000x, so an ingest-time rate would read
+about fifty thousand an hour and mean nothing. The dashboard buckets on
+`Alert.ts` - the time the sensor says the event happened - using an OpenSearch
+`date_histogram` with `size: 0`, so no alert bodies travel for a dashboard
+count. The mean divides by the *span* in hours, quiet hours included: an
+attack that pauses did not go twice as fast while it was paused. The payload
+carries a one-line note saying which clock it used, because a rate without its
+clock is not a measurement.
+
+### D83 - Severity agreement is quoted from the last eval, never recomputed live
+
+Severity agreement and the false-positive rate need labelled ground truth.
+Live traffic has none, so a dashboard cannot compute them, and any figure it
+showed would be invented. `evals/run.py --save` writes a report to
+`docs/evals/`, and `/metrics` reads the newest one and shows its provenance -
+mode, model, when it ran, how many incidents were scored - beside the numbers.
+With no report saved, the dashboard says so instead of showing zeroes, which
+would read as "no false positives" rather than "nobody has measured".
+
+Every quoted figure carries the dataset caveat: about fifty synthetic alerts
+labelled by hand by the people who generated them. That is a regression check,
+not evidence about real traffic.
+
+### D84 - `demo-reset` removes volumes; it does not delete rows
+
+The audit log is append-only and the database enforces it: `UPDATE` and
+`DELETE` are revoked on `audit_log` and a trigger raises on either. A reset
+that worked by deleting rows would need those rights back, and the moment they
+exist the guarantee is a convention rather than a constraint. So clean state
+means `docker compose down -v`: a new volume, a new genesis entry, and a
+chain that has never been edited because it has never existed. The demo is not
+a reason to soften the one thing this system promises about its own record.
+
+It also means the reset asks before it runs, because the thing it destroys is
+not just demo data.
+
+### D85 - "Latest verdict" means most recently written, not most recently created
+
+Re-triaging an incident writes a row keyed on `(incident_id, input_digest)`,
+and the digest covers the enrichment that came back. So the failure-path demo
+produces two rows: a healthy one and a degraded one. Restoring intel re-writes
+the *healthy* digest, updating a row that was created first - and the upsert
+deliberately preserves `created_at`, because the row is the verdict for that
+input and the input has not changed.
+
+Ordering history by `created_at` therefore left the console showing the
+degraded verdict after the outage was over. The fix is to order by
+`updated_at` (and, in the test double, by write sequence): history still shows
+both verdicts, and the current one is the one most recently written. Found by
+running the failure demo and its restore back to back, which is the argument
+for scripting failure paths rather than describing them.
+
+### D86 - The quiet greys got lighter after an axe pass
+
+`ink-500` measured 3.4:1 on `ink-950` and `ink-400` 6.2:1. As body text the
+quiet one failed WCAG AA, and axe flagged it as serious on every screen - 29
+nodes on the queue alone. Both moved a stop lighter: 5.7:1 and 8.3:1 on
+`ink-950`, and 4.6:1 at the worst pairing still in use. The step between them
+is preserved, so "quiet" still reads as quiet; it just reads.
+
+The run is `npm run e2e` with `e2e/accessibility.spec.ts`, which fails on any
+serious or critical violation and prints moderate and minor ones without
+failing. All five screens plus the confirm dialog now come back clean.
+
+### D87 - The report names the provider model, not only the alias
+
+Application code names `triage-primary`, and LiteLLM echoes that alias back in
+the response body: ask for the alias, get the alias. The provider model behind
+it arrives in the `x-litellm-model-name` header - `openai/gpt-4.1`.
+
+Both are kept, in separate fields, because they answer different questions.
+`used_fallback` is decided by comparing *aliases*, and a comparison against the
+provider name would mark every single call a fallback. The provider name is
+what answers "which model produced this verdict?", which is the question
+anyone auditing a bad call, a cost line or an eval actually asks - and a report
+naming only the alias cannot answer it. Migration `0005` adds the column,
+nullable and defaulted to empty, so verdicts written before it honestly say
+they do not know.
+
+### D88 - Fault injection is a command-line flag, not a configuration setting
+
+`python -m triage.assess run --fail-source virustotal` points one source at a
+fetcher that times out. It lives on the command line rather than in `.env`
+because a failure demo has to be repeatable on stage, and the alternative -
+unplugging something and hoping - is not. Everything downstream of the fetch
+is the production path: the real timeout and retry run, the breaker trips, the
+record comes back `unknown` carrying its reason, and triage takes the
+confidence penalty.
+
+The demo also bypasses the Redis cache, and that is the honest part. With a
+warm cache the sources can be down for a while and triage never notices - the
+cache is the first line of defence and it works. The degraded path is what
+happens when the outage outlasts the cached answers, and showing it means
+saying which of the two is on screen.
+
+### D89 - The demo generates its own credentials, and never prints a provider key
+
+`make demo` has to be one command, and the API refuses to serve without
+`API_ANALYST_TOKEN`. So the demo generates any missing demo credential into
+`.env` - appending only, never rewriting a value something may already hold -
+and prints the tokens at the end, because the operator needs them to sign in.
+
+Provider keys are a different thing entirely: the script does not read them,
+does not print them, and the summary says so in as many words. The saved
+rehearsal transcript has the credential lines redacted, and `save()` refuses
+to write a transcript that contains a credential value at all - a transcript
+is a file somebody will commit, and the cost of being wrong once is a token in
+git history forever.
+
+### D90 - Redpanda Console moved off port 8080
+
+It had `8080:8080` from milestone 1, and the triage API's default is also
+8080. Nothing noticed until `make demo` tried to start both and Docker refused
+the second bind. The API keeps 8080, because that is the port the README, the
+console and the demo all name; the topic inspector moved to 8085 and is now
+bound to 127.0.0.1 like everything else. A developer convenience does not get
+to take the port the demo tells people to open.
+
+### D91 - The intel smoke test reports "not verified" rather than passing quietly
+
+Every fixture in `fixtures/intel/` was written by hand against the published
+response shapes. They are plausible; they are not recordings. `make
+intel-smoke` calls each configured API once, with the cache off, against a
+deliberately dull public indicator, and checks field by field that the parser
+mapped the response onto the typed contract - types and ranges, not values,
+because the point is the mapping and not what an IP scores today.
+
+With no key configured it prints NOT VERIFIED, says in as many words that the
+fixtures are hand-written, and exits 0. Exiting 0 is deliberate: "nobody has
+checked" is a true result and should not read as a broken build. On this
+machine no threat-intel key is set, so this remains **not verified**.
+
+### D92 - The "tracing disabled" notice belongs to a tracer somebody asked for
+
+`NULL_TRACER = Tracer(enabled=False)` is a module-level sentinel, so building
+it logged `tracing_disabled  reason='not configured'` the moment anything
+imported `triage.tracing`. Rehearsal 1 printed that line twice during the
+planning step on a run that sent five traces to Langfuse and recorded them.
+A log line that contradicts the system's actual behaviour is worse than no
+line: on a demo screen it reads as a broken gateway.
+
+The constructor takes `announce=False`, which only the sentinel passes. A
+tracer built from settings still says so when it cannot trace, because that
+is a real finding about a real run. Tested by swapping the module's logger
+rather than capturing a stream - structlog holds the stream it was
+configured with, so neither `capsys` nor `capfd` sees it once the suite has
+configured logging, which cost two failed attempts to learn.
+
+### D93 - The latency tile says which span it measures
+
+`latency_ms` is the graph's own work: enrichment plus the model call. Against
+the deterministic fake model that is about a millisecond, so the dashboard
+read "p95 triage latency 0.0s". True, and an overclaim by omission - the
+brief says not to present synthetic results as real-world performance, and a
+reader takes that tile for alert-to-verdict wall clock.
+
+The figure stays as it is, because changing what it measures to flatter it
+would be worse. The tile caption now names the span (`enrich + model`), the
+payload carries a `notes.latency` that says what it is not, and the page
+prints it under the tiles. The live measurement anyone actually wants -
+mean seconds to triage, 3.977s over three incidents - comes from the eval
+report, which is already on the page and already labelled synthetic.
+
+### D94 - The capture scripts load the same credentials file as the test run
+
+`scripts/screenshots.mjs` needed `E2E_ANALYST_TOKEN` and `E2E_INCIDENT_A`
+from the environment while `playwright.config.ts` loaded them from
+`console/.env.e2e`, so the fallback screenshots - the thing that exists for
+the demo failing - needed a hand-assembled command line that nobody would
+remember under pressure. Both now read `.env.e2e`, through
+`scripts/load-env.mjs`. The TypeScript config keeps its own typed copy of
+those fifteen lines; importing an `.mjs` helper into it costs more than the
+duplication, and a comment in each points at the other.
+
+### D95 - Shares of incidents count each incident's standing verdict once
+
+`triage_results` is keyed on `(incident_id, input_digest)`, so re-triaging an
+incident whose enrichment changed writes a second row instead of overwriting
+the first. That is the right storage decision - the degraded verdict and the
+healthy one are both part of the record, and the audit chain references both.
+
+The dashboard was reading every row. After one `make demo-intel-down` and its
+restore, three triaged incidents showed as "4 triaged", "enrichment degraded
+25%" and "auto-closed 25%" on a stack where every source was answering and
+nothing was degraded. Rehearsing the failure path quietly made the health
+numbers worse and left them that way.
+
+`current_results()` keeps the newest row per incident - both repositories
+return results newest-written first, which is the contract D85 established -
+and `decision_summary` and `enrichment_summary` go through it. Cost, latency
+and the gateway tally still count every row on purpose: those calls were
+really made and really paid for, and a bill that forgets the retry is a
+worse lie than a stale share. The `notes.shares` string on `/metrics` says
+which figures cover which rows, so the page does not have to be read
+alongside this file.
+
+Found by looking at a screenshot, not by a test. The unit tests had passed
+because every fixture result defaulted to the same incident id, so each of
+them was a one-incident case and the bug had nowhere to show.
+
 ## Deferred, with a deadline
 
 | Thing | Where it lands |
@@ -1414,13 +1620,13 @@ before it touches the page.
 | ~~Audit tables, hash chain, `/audit/verify`~~ | done in m5 |
 | Entity index moved to Postgres if alert volume outgrows memory | when it does, see D28 |
 | MinIO object-lock mirror actually written to | **not verified**; no store that enforces object lock could be pulled, see D64 |
-| Langfuse keys seeded automatically rather than by hand | m7 |
-| Intel fixtures re-recorded from real APIs (`--live`) | whenever keys exist |
-| A live triage run on the configured primary (`claude-sonnet-5-5`) | when `ANTHROPIC_API_KEY` is set, see D52 |
+| ~~Langfuse keys seeded automatically rather than by hand~~ | done: `LANGFUSE_INIT_*` in the compose file seeds the project from `.env` on first boot. Verified in m7 - 17 traces present after a live eval |
+| Intel fixtures re-recorded from real APIs (`--live`) | **not verified**: `make intel-smoke` reports no key configured, see D91 |
+| A live triage run on the cross-vendor backstop (`claude-sonnet-5-5`) | when `ANTHROPIC_API_KEY` is set, see D52. The OpenAI primary and fallback both run live |
 | ~~Triage results folded into the hash-chained audit log~~ | done in m6, see D68 |
 | ATT&CK bundle swapped for the full MITRE export | optional, `ATTACK_STIX_PATH` |
 | ~~The planner run as a worker off the triage stream, not a CLI pass~~ | done in m6: `python -m triage.respond worker`, see D69 |
 | Real analyst usernames added to `PROTECTED_USERS` | at deployment, see D57 |
 | ~~Next.js console against this API~~ | done in m6 |
-| `assess` run as a worker off the incident stream | m7 - the planner worker is done, triage is still a CLI pass |
-| Dashboards (Langfuse, cost, refusal counts) | m7 |
+| `assess` run as a worker off the incident stream | **not done**: triage is still a CLI pass that `make demo` runs. The planner worker exists; this one would follow the same shape |
+| ~~Dashboards (Langfuse, cost, refusal counts)~~ | done in m7: `/metrics` and the console's Metrics page, see D82, D83 |

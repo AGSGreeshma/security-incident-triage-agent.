@@ -77,6 +77,7 @@ def triage_payload(result: TriageResult) -> dict[str, object]:
         # Provenance. An investigator needs to know which model said this.
         "model_requested": result.model_requested,
         "model_used": result.model_used,
+        "provider_model": result.provider_model,
         "used_fallback": result.used_fallback,
         "attempts": result.attempts,
         "prompt_tokens": result.prompt_tokens,

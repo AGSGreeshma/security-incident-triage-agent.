@@ -7,6 +7,7 @@ import { signOut } from "@/lib/api";
 
 const LINKS = [
   { href: "/queue", label: "Queue" },
+  { href: "/metrics", label: "Metrics" },
   { href: "/audit", label: "Audit" },
 ];
 

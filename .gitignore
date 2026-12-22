@@ -34,3 +34,4 @@ evals/out/
 # cannot reach. See DECISIONS D64.
 head.json
 *.checkpoint.json
+.demo-state.json

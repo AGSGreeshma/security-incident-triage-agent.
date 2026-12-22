@@ -241,3 +241,93 @@ export interface VerifyResult {
   checkpoint: Record<string, unknown> | null;
   entry_count: number;
 }
+
+// --- metrics (milestone 7) -------------------------------------------------
+// Every field here is computed by the API from stored records. Where it could
+// not compute one it sends null, or an `unavailable` string saying why; the
+// page renders that reason rather than a zero.
+
+export interface HourBucket {
+  hour: string;
+  alerts: number;
+}
+
+export interface AlertRate {
+  unavailable?: string;
+  buckets?: HourBucket[];
+  total?: number;
+  span_hours?: number;
+  from?: string;
+  to?: string;
+  mean_per_hour?: number | null;
+  peak_per_hour?: number | null;
+  peak_hour?: string | null;
+}
+
+export interface EvalHeadline {
+  report: string;
+  mode: string;
+  model: string;
+  generated_at: string | null;
+  incidents_scored: number;
+  severity_agreement: number;
+  severity_within_one: number;
+  false_positive_rate: number;
+  false_negative_rate: number;
+  mean_seconds_to_triage: number;
+  passed: boolean;
+  /** UNTRUSTED-adjacent: written by the eval, rendered as plain text. */
+  dataset: string;
+}
+
+export interface Metrics {
+  generated_at: string;
+  incidents: number;
+  triaged: number;
+  by_severity: Record<string, number>;
+  audit_entries: number;
+  audit_intact: boolean;
+  alerts: AlertRate;
+  decisions: {
+    by_decision: Record<string, number>;
+    triaged: number;
+    auto_closed: number;
+    auto_closed_share: number | null;
+    needs_action: number;
+    needs_human: number;
+  };
+  latency: {
+    samples: number;
+    p50_ms: number | null;
+    p95_ms: number | null;
+    max_ms: number | null;
+  };
+  cost: {
+    total_usd: number;
+    tokens: number;
+    per_triaged_incident_usd: number | null;
+    per_incident_usd: number | null;
+  };
+  enrichment: {
+    degraded: number;
+    degraded_share: number | null;
+    failed_sources: Record<string, number>;
+    mean_confidence_penalty: number | null;
+  };
+  models: {
+    answered_by: Record<string, number>;
+    used_fallback: number;
+    retried: number;
+  };
+  gate: {
+    approvals_granted: number;
+    approvals_rejected: number;
+    executions_refused: number;
+    executions_run: number;
+    triage_recorded: number;
+  };
+  evaluation: EvalHeadline | null;
+  /** Where per-incident traces live. A host, never a key. */
+  tracing: { configured: boolean; host: string | null };
+  notes: Record<string, string>;
+}

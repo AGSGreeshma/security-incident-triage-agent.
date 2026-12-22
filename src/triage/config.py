@@ -70,6 +70,10 @@ class Settings(BaseSettings):
 
     # Observability
     langfuse_host: str = "http://localhost:3000"
+    #: Where a *browser* can reach Langfuse. In compose the API talks to
+    #: http://langfuse:3000, which is meaningless outside the network, so the
+    #: dashboard links to this instead. Empty falls back to langfuse_host.
+    langfuse_public_url: str = ""
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
 
@@ -113,6 +117,10 @@ class Settings(BaseSettings):
     api_senior_identity: str = "analyst:senior@gamma.local"
     #: Comma-separated origins for the Next.js console.
     api_cors_origins: str = "http://localhost:3001,http://127.0.0.1:3001"
+    #: Where `evals/run.py --save` writes, and where the metrics endpoint
+    #: looks for the last eval. Read-only to the API: severity agreement
+    #: needs labelled ground truth, which is an eval's job, not a dashboard's.
+    eval_report_dir: str = "docs/evals"
 
     # Behaviour
     response_dry_run: bool = True

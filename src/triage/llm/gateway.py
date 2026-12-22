@@ -94,7 +94,13 @@ class Completion:
     model_requested: str
     #: What the gateway says actually answered. Differs from
     #: ``model_requested`` when the router failed over inside the gateway.
+    #: Still a logical name: LiteLLM echoes the alias it was asked for.
     model_used: str
+    #: The provider model behind the alias - "openai/gpt-4.1" - read from
+    #: LiteLLM's ``x-litellm-model-name`` header. Empty when the gateway did
+    #: not say. Reported, never matched on: the alias is what routing means,
+    #: and a report that only names the alias cannot say what answered.
+    provider_model: str = ""
     usage: Usage = field(default_factory=Usage)
     cost_usd: float = 0.0
     latency_ms: float = 0.0
@@ -113,6 +119,7 @@ class Completion:
         return {
             "model_requested": self.model_requested,
             "model_used": self.model_used,
+            "provider_model": self.provider_model,
             "used_fallback": self.used_fallback,
             "prompt_tokens": self.usage.prompt_tokens,
             "completion_tokens": self.usage.completion_tokens,
@@ -320,6 +327,7 @@ class LiteLLMGateway(LLMClient):
             text=text,
             model_requested=model,
             model_used=str(body.get("model") or model),
+            provider_model=str(response.headers.get("x-litellm-model-name") or ""),
             usage=Usage.from_payload(body.get("usage")),
             cost_usd=_cost_from(body, response.headers),
             latency_ms=elapsed,

@@ -84,11 +84,28 @@ def client_for(args: argparse.Namespace, settings: Settings) -> LLMClient:
 
 
 def enricher_for(args: argparse.Namespace, settings: Settings) -> Enricher:
+    """The enricher this run should use.
+
+    ``--fail-source`` is fault injection, and deliberately lives on the
+    command line rather than in configuration: the failure-path demo has to be
+    scripted and repeatable, and the alternative - unplugging something and
+    hoping - is neither. It points the named source at a fetcher that always
+    times out, so the degraded path runs through exactly the production code:
+    the breaker trips, the record comes back ``unknown`` with its reason,
+    ``enrichment_complete`` goes false and triage takes the confidence penalty.
+    """
     if getattr(args, "no_enrich", False):
         return NullEnricher()
-    from triage.intel.service import IntelService
+    from triage.intel.models import FailureKind
+    from triage.intel.service import IntelService, force_source_failure
 
-    return ServiceEnricher(IntelService.from_settings(settings))
+    service = IntelService.from_settings(settings)
+    for source in getattr(args, "fail_source", None) or []:
+        force_source_failure(
+            service, source, FailureKind(getattr(args, "fail_kind", "timeout"))
+        )
+        log.warning("intel_source_forced_down", source=source)
+    return ServiceEnricher(service)
 
 
 def tracer_for(args: argparse.Namespace, settings: Settings) -> Tracer:
@@ -311,6 +328,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="use the LiteLLM gateway (needs keys and costs money)",
     )
     run.add_argument("--no-enrich", action="store_true", help="skip intel lookups")
+    run.add_argument(
+        "--fail-source",
+        action="append",
+        metavar="SOURCE",
+        help=(
+            "force an intel source to fail (repeatable): virustotal, abuseipdb, "
+            "misp, attack. For the failure-path demo."
+        ),
+    )
+    run.add_argument(
+        "--fail-kind",
+        default="timeout",
+        choices=["timeout", "rate_limit", "http_error", "malformed"],
+        help="how --fail-source should fail (default: timeout)",
+    )
     run.add_argument("--no-trace", action="store_true", help="skip Langfuse")
     run.add_argument("--dry-run", action="store_true", help="do not write to Postgres")
     run.add_argument(

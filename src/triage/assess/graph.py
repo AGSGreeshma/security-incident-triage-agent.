@@ -100,6 +100,7 @@ class TriageState(TypedDict, total=False):
     latency_ms: float
     model_requested: str
     model_used: str
+    provider_model: str
     used_fallback: bool
     result: TriageResult | None
 
@@ -256,6 +257,7 @@ async def node_triage(
         "latency_ms": state.get("latency_ms", 0.0) + completion.latency_ms,
         "model_requested": completion.model_requested or cfg.model,
         "model_used": completion.model_used,
+        "provider_model": completion.provider_model,
         "used_fallback": bool(state.get("used_fallback")) or completion.used_fallback,
         "errors": state.get("errors", []),
     }
@@ -362,6 +364,7 @@ async def node_decide(state: TriageState) -> TriageState:
         "indicators_enriched": len(enrichment.bundles),
         "model_requested": state.get("model_requested", ""),
         "model_used": state.get("model_used", ""),
+        "provider_model": state.get("provider_model", ""),
         "used_fallback": bool(state.get("used_fallback")),
         "attempts": state.get("attempts", 0),
         "prompt_tokens": (state.get("usage") or Usage()).prompt_tokens,
@@ -604,6 +607,7 @@ def render_result(result: TriageResult, *, verbose: bool = True) -> str:
     if verbose:
         lines.append(
             f"  model: {result.model_used or result.model_requested or 'n/a'}"
+            + (f" ({result.provider_model})" if result.provider_model else "")
             + ("  (fallback)" if result.used_fallback else "")
             + f"  attempts={result.attempts}"
             f"  tokens={result.prompt_tokens}/{result.completion_tokens}"

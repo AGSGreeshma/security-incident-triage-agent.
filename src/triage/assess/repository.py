@@ -80,6 +80,12 @@ class InMemoryTriageRepository:
     def __init__(self) -> None:
         self._rows: dict[tuple[str, str], TriageResult] = {}
         self._order: dict[tuple[str, str], int] = {}
+        #: Write order, which is not row order. Re-triaging an incident whose
+        #: enrichment recovered writes the *earlier* input digest again; that
+        #: verdict is the current one even though its row is older. Ordering
+        #: history by row id would keep showing the degraded verdict. See D85.
+        self._written: dict[tuple[str, str], int] = {}
+        self._writes = 0
         self._next_id = 1
 
     async def save(self, result: TriageResult) -> int:
@@ -97,6 +103,8 @@ class InMemoryTriageRepository:
             row_id = self._next_id
             self._next_id += 1
             self._order[key] = row_id
+        self._writes += 1
+        self._written[key] = self._writes
         self._rows[key] = stored
         return row_id
 
@@ -106,7 +114,7 @@ class InMemoryTriageRepository:
 
     async def history(self, incident_id: str, *, limit: int = 20) -> list[TriageResult]:
         rows = [
-            (self._order[key], value)
+            (self._written[key], value)
             for key, value in self._rows.items()
             if key[0] == incident_id
         ]
@@ -118,7 +126,7 @@ class InMemoryTriageRepository:
         return rows[0] if rows else None
 
     async def list_results(self, *, limit: int = 100) -> list[TriageResult]:
-        rows = sorted(self._rows.items(), key=lambda pair: self._order[pair[0]], reverse=True)
+        rows = sorted(self._rows.items(), key=lambda pair: self._written[pair[0]], reverse=True)
         return [value.model_copy(deep=True) for _, value in rows[:limit]]
 
     async def count(self) -> int:
@@ -127,6 +135,8 @@ class InMemoryTriageRepository:
     async def clear(self) -> None:
         self._rows.clear()
         self._order.clear()
+        self._written.clear()
+        self._writes = 0
         self._next_id = 1
 
     async def close(self) -> None:
@@ -139,7 +149,7 @@ _SELECT = """
            enrichment_complete, failed_sources, indicators_enriched,
            model_requested, model_used, used_fallback, attempts,
            prompt_tokens, completion_tokens, cost_usd, latency_ms,
-           trace_id, created_at
+           trace_id, created_at, provider_model
     FROM triage_results
 """
 
@@ -176,10 +186,11 @@ class PostgresTriageRepository:
                      model_confidence, confidence_penalty, rationale, reason,
                      failure, enrichment_complete, failed_sources,
                      indicators_enriched, model_requested, model_used,
-                     used_fallback, attempts, prompt_tokens, completion_tokens,
-                     cost_usd, latency_ms, trace_id, created_at, updated_at)
+                     provider_model, used_fallback, attempts, prompt_tokens,
+                     completion_tokens, cost_usd, latency_ms, trace_id,
+                     created_at, updated_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (incident_id, input_digest) DO UPDATE SET
                     decision            = EXCLUDED.decision,
                     severity            = EXCLUDED.severity,
@@ -194,6 +205,7 @@ class PostgresTriageRepository:
                     indicators_enriched = EXCLUDED.indicators_enriched,
                     model_requested     = EXCLUDED.model_requested,
                     model_used          = EXCLUDED.model_used,
+                    provider_model      = EXCLUDED.provider_model,
                     used_fallback       = EXCLUDED.used_fallback,
                     attempts            = EXCLUDED.attempts,
                     prompt_tokens       = EXCLUDED.prompt_tokens,
@@ -220,6 +232,7 @@ class PostgresTriageRepository:
                     result.indicators_enriched,
                     result.model_requested,
                     result.model_used,
+                    result.provider_model,
                     result.used_fallback,
                     result.attempts,
                     result.prompt_tokens,
@@ -311,6 +324,7 @@ class PostgresTriageRepository:
                     latency_ms=float(row[21] or 0),
                     trace_id=row[22],
                     created_at=row[23],
+                    provider_model=row[24] or "",
                     evidence=evidence,
                     validation_errors=errors,
                 )
@@ -332,7 +346,8 @@ class PostgresTriageRepository:
         conn = await self._connection()
         async with conn.cursor() as cur:
             await cur.execute(
-                _SELECT + " WHERE incident_id = %s ORDER BY created_at DESC, id DESC LIMIT %s",
+                _SELECT
+                + " WHERE incident_id = %s ORDER BY updated_at DESC, id DESC LIMIT %s",
                 (incident_id, limit),
             )
             rows = await cur.fetchall()
@@ -346,7 +361,7 @@ class PostgresTriageRepository:
         conn = await self._connection()
         async with conn.cursor() as cur:
             await cur.execute(
-                _SELECT + " ORDER BY created_at DESC, id DESC LIMIT %s", (limit,)
+                _SELECT + " ORDER BY updated_at DESC, id DESC LIMIT %s", (limit,)
             )
             rows = await cur.fetchall()
         return await self._hydrate(conn, rows)

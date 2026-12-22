@@ -8,9 +8,10 @@ overwritten - so idempotency tests exercise the worker's real logic.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
 
 from triage.schemas.alert import Alert
-from triage.store.base import IngestResult
+from triage.store.base import HourBucket, IngestResult
 
 
 class InMemoryAlertStore:
@@ -41,6 +42,16 @@ class InMemoryAlertStore:
 
     async def count(self) -> int:
         return len(self.docs)
+
+    async def hourly_counts(self) -> list[HourBucket]:
+        counts: dict[datetime, int] = {}
+        for doc in self.docs.values():
+            moment = datetime.fromisoformat(doc["ts"])
+            if moment.tzinfo is None:  # pragma: no cover - the schema requires one
+                moment = moment.replace(tzinfo=UTC)
+            hour = moment.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+            counts[hour] = counts.get(hour, 0) + 1
+        return [HourBucket(hour=hour, alerts=counts[hour]) for hour in sorted(counts)]
 
     async def close(self) -> None:
         return None
