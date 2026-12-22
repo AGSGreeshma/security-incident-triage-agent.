@@ -22,6 +22,9 @@ dependencies = [
     # litellm SDK. Every model call goes out over plain HTTP to the LiteLLM
     # proxy, and a test asserts no provider SDK is importable or declared.
     "langfuse>=2.60,<3",
+    # The analyst console API (milestone 5). Still no provider SDK here.
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +32,11 @@ dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
+    # TestClient drives the real FastAPI routes rather than a mock.
+    "httpx>=0.27",
+    # Only for tools/probe_object_lock.py, which answers "does this store
+    # actually ENFORCE object lock?". Not imported by src/.
+    "boto3>=1.35",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -43,6 +51,12 @@ markers = [
     # Spawns the MCP server as a subprocess and talks to it over stdio.
     # Slower than the rest; deselect with -m "not mcp".
     "mcp: drives a real MCP stdio session",
+    # Needs the compose stack's Postgres. The DB-level append-only controls
+    # and the single-use index cannot be tested anywhere else - an in-memory
+    # twin asserting its own rules would prove nothing about the database.
+    # Skipped automatically when the database is unreachable; deselect with
+    # -m "not postgres".
+    "postgres: needs a live Postgres from docker-compose",
 ]
 
 [tool.ruff]

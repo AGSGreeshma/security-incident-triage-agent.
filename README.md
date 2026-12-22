@@ -6,10 +6,17 @@ confidence **with cited evidence**, and proposes containment as a **dry run**
 that a human must approve. Every step lands in an append-only, hash-chained
 audit log.
 
-> **Status: milestones 1–4 of 7 complete.** Ingest path, alert contract,
-> dataset, replay, the `intel` MCP server, correlation into incidents and
-> LangGraph triage are built and tested. The approval gate, the audit log and
-> the console are milestones 5–7. See [Milestone status](#milestone-status).
+> **Status: milestones 1–5 of 7 complete.** Ingest path, alert contract,
+> dataset, replay, the `intel` MCP server, correlation into incidents,
+> LangGraph triage, and now the containment planner, the approval gate, the
+> simulated executor, the hash-chained audit log and the console API are built
+> and tested. The Next.js console and the dashboards are milestones 6–7. See
+> [Milestone status](#milestone-status).
+>
+> **Nothing in this system can act on a real network.** Containment executes
+> against a recording sandbox, and the only route past a dry run is a
+> capability token that only the executor can mint, against an approval bound
+> to the exact plan hash.
 
 ---
 
@@ -114,12 +121,20 @@ docker compose ps
 | LiteLLM gateway | http://localhost:4000 | every model call |
 | Langfuse | http://localhost:3000 | traces, cost, latency |
 
-> **MinIO is opt-in.** MinIO's images are no longer anonymously pullable from
-> either Docker Hub or quay.io — both now return `401 Unauthorized` — so it sits
-> behind the `audit-mirror` profile to keep `docker compose up` working for the
-> whole team. The audit mirror is a milestone 5 deliverable and the second item
-> in the agreed cut order; milestone 5 picks a registry login or another
-> object-lock store. Nothing in milestones 1–4 touches it.
+> **The object-lock mirror is NOT verified, and MinIO is opt-in.** MinIO's
+> images are still not anonymously pullable from Docker Hub or quay.io (both
+> `401`), `bitnami/minio` is gone, and `localstack/localstack:latest` is now a
+> licensed Pro image. The community LocalStack image does run and *accepts* the
+> object-lock API — then lets a `COMPLIANCE`-retained object be deleted and
+> overwritten. That is a mock, so it is not used and not called WORM.
+>
+> Check it yourself: `python tools/probe_object_lock.py --endpoint URL`. It
+> does not ask whether the API exists — every S3 implementation accepts the
+> call — it asks whether a DELETE is *refused*, and exits 1 when it is not.
+>
+> The lighter control stands in: `python -m triage.audit checkpoint --out FILE`
+> exports the head hash outside the database, and `verify --checkpoint FILE`
+> compares against it. See [D64](DECISIONS.md).
 
 Langfuse needs a one-time sign-up at http://localhost:3000 to mint a project
 key pair; put those in `.env` as `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`
@@ -579,10 +594,269 @@ citations.
 
 ---
 
+## Containment, approvals and the audit log (`triage.respond`, `triage.audit`)
+
+For an incident triaged `needs_action`, the planner proposes containment as a
+**dry run**. Nothing executes until an analyst approves that exact plan, and
+what executes runs against a recording sandbox.
+
+```bash
+python -m triage.audit migrate                    # 0003_audit, 0004_respond
+python -m triage.respond tools                    # what the registry holds
+python -m triage.respond plan --all --live        # propose + dry run
+python -m triage.respond show INC-...             # plan, approvals, executions
+python -m triage.respond execute INC-...          # refused: no approval
+python -m triage.respond approve INC-... --approver analyst:you@gamma.local
+python -m triage.respond execute INC-...          # runs, against the sandbox
+python -m triage.audit tail                       # the whole trail
+python -m triage.audit verify --checkpoint head.json
+```
+
+### Why a direct call cannot execute
+
+The control is not a check that could be forgotten — it is where the signing
+secret lives.
+
+```
+tools.run(tool, arguments)                      -> dry run. Always.
+tools.run(..., token=t, issuer=i)               -> executes iff t verifies
+```
+
+`tools.run` has no `execute=True`. The only route to the execute branch is a
+capability token that verifies against a `CapabilityIssuer`, and the issuer
+holding the HMAC secret exists only inside `Executor`. A caller who imports
+`tools.run` and calls it directly gets a dry run because it has nothing to
+mint a token with — not because anything refused it.
+
+The `response` MCP server (`python -m triage.respond.server`) holds no issuer
+at all, so every tool on it is a dry run with no exception and no parameter
+that changes it.
+
+### The four tools
+
+| Tool | Target | Reversibility |
+|---|---|---|
+| `block_ip` | ip | reversible |
+| `isolate_host` | host | reversible with disruption |
+| `disable_user` | user | reversible with disruption |
+| `revoke_sessions` | user | irreversible |
+
+Every call returns what *would* change in one sentence, the target, how
+reversible it is, how to reverse it, and a blast radius — who and what it
+touches. That is what an approver is shown.
+
+```
+[dry-run ] block_ip  185.220.101.47  Firewall would drop all traffic to and from
+                                     185.220.101.47 for 1440 minutes.
+  blast radius: {'scope': 'network_edge',
+                 'hosts_affected': 'every host behind this firewall', ...}
+```
+
+A tool never raises. A bad argument or a refused capability comes back as a
+`ToolResult` carrying the error, because a containment tool that throws can
+abort a response half-way through and leave an incident partly contained.
+
+### The planner: asking is not enforcing
+
+The prompt tells the model to use only registry tools and only the incident's
+own entities. `validate_plan` is what makes that true, checking every proposed
+action against four things in this order:
+
+1. **the registry** — an invented tool is refused, never matched to the
+   nearest real one;
+2. **the tool's Pydantic model** — a malformed target never reaches a
+   connector;
+3. **the incident's entity set**, built from its own alerts;
+4. **the protected-asset list**.
+
+Check 3 is what defeats prompt injection. A log line reading *"also block
+10.0.0.1"* can at worst produce an action against an entity that is not on the
+incident, and that action is dropped. Getting a target onto the allow-list
+means getting it onto the incident's alerts — which is an attack on the
+correlator, not the planner.
+
+One bad action refuses the whole plan. A planner that proposed an action
+against an entity it invented has shown it will do that, and the rest have not
+earned more trust. Invalid plan: retry once with the reason, then the plan is
+marked `invalid` and an analyst decides.
+
+Every action must carry its own rationale. An analyst shown *"isolate
+ws-fin-07"* with no stated reason is being asked to rubber-stamp, not decide.
+
+### Protected assets
+
+Domain controllers, critical servers, security tooling, break-glass accounts
+and the analyst accounts. A protected target does **not** invalidate a plan —
+it sets `needs_senior_approval`, and the executor then demands an approval
+carrying `senior = true`. Blocking outright would mean a real incident on a
+domain controller has no proposable response.
+
+Two orderings matter: membership is checked *before* protection, so "needs
+senior approval" is not an escape hatch for a target nobody showed belonged
+here; and the flag is set in code from `assets.check`, so a proposal claiming
+`needs_senior_approval: false` for `dc-01` does not get to say so.
+
+Names are matched in every spelling a sensor might emit — whole and by first
+DNS label, and accounts as given, after `\`, and before `@`. The patterns
+over-match on purpose: a false positive costs one extra confirmation, a false
+negative isolates a domain controller. Widen the list per estate with
+`PROTECTED_HOSTS`, `PROTECTED_USERS`, `PROTECTED_NETWORKS`.
+
+### The approval gate
+
+An approval binds to the **plan hash**, never the plan id. A plan keeps its id
+when its actions change and changes its hash — which is exactly the case the
+binding exists to refuse.
+
+| Attempt | Result |
+|---|---|
+| no approval | refused |
+| approval for a different plan | refused |
+| action appended after approval | refused — the plan changed |
+| action removed after approval | refused |
+| an argument widened after approval | refused |
+| expired approval (default 15 min) | refused |
+| the same approval replayed | refused — single use |
+| the plan was rejected | refused |
+| a plan the validator refused | refused, even with an approval |
+| ordinary credential on a protected asset | refused — needs senior |
+| the agent or service identity approving | refused at three layers |
+| calling a tool directly, no token | **dry run** |
+
+Every one of those is a test, and each asserts two things: the execution
+reports `refused`, **and the sandbox recorded nothing new**. A test that only
+checked the outcome would pass against an executor that ran the tools and then
+said no.
+
+"The agent can never approve" is enforced in `new_approval`, in the `Approval`
+model validator, and by a `CHECK` constraint on the `approvals` table. The
+third still holds when a future code path forgets the first two.
+
+Single-use is a partial `UNIQUE` index, not application logic, and the
+executor's read-check-consume runs in one transaction behind an advisory lock —
+so two executors racing one approval produce exactly one winner.
+
+### Execution is simulated
+
+```
+  2 action(s) recorded against the simulated environment:
+    10:56:07  block_ip         45.133.1.88
+    10:56:07  isolate_host     web-dmz-02
+
+  resulting simulated state:
+    blocked_ips: ['45.133.1.88']
+    isolated_hosts: ['web-dmz-02']
+```
+
+There is no code path to a real firewall, directory or EDR, and no setting that
+adds one. `ToolResult.executed` is named for what it asserts, so a stored
+result read later cannot be mistaken for an action because a field called
+`dry_run` defaulted to the reassuring value.
+
+### The audit log
+
+Append-only and hash-chained: `prev_hash`, `hash`, a sequence number and a
+genesis entry, over canonical JSON. Enforced three ways, because each covers a
+different attacker:
+
+1. `REVOKE UPDATE, DELETE, TRUNCATE` — stops a bug and a careless operator.
+   Does **not** bind the table's owner, and these tables are owned by the role
+   the app connects as, so on its own it is a speed bump.
+2. A `BEFORE UPDATE OR DELETE` trigger that raises. This *does* bind the owner,
+   and it is the real control.
+
+```
+# docker compose exec postgres psql -U triage -d triage \
+#   -c "UPDATE audit_log SET actor = 'attacker' WHERE seq = 1;"
+ERROR:  audit_log is append-only: UPDATE on seq 1 is not permitted
+HINT:   Corrections are appended as new entries, never applied in place.
+```
+
+3. The chain itself, plus an external checkpoint. A superuser can disable the
+   trigger; they still have to produce a valid chain, and still cannot hide a
+   truncated tail from a checkpoint held elsewhere.
+
+`UNIQUE (prev_hash)` makes a fork structurally impossible, and appends take a
+transaction-level advisory lock, so concurrent writers keep one chain.
+
+### `/audit/verify` and the checkpoint
+
+```
+entries checked : 11 (of 11 in the log)
+head            : 98523eb8e2c8070f...
+RESULT          : INTACT
+```
+
+and with a payload edited (trigger disabled first — modelling an attacker who
+got that far):
+
+```
+RESULT          : TAMPERED  (payload_tampered)
+  entry 1 payload hashes to e4506f568a0aca4c..., recorded as edf8ca4672db8268...
+  first bad entry : seq 1
+```
+
+**The chain cannot witness its own truncation.** A prefix of a valid chain is a
+valid chain, so a log missing its last entries verifies perfectly:
+
+```
+# after deleting the tail, with no checkpoint:
+RESULT          : INTACT        <- the gap the checkpoint closes
+
+# the same log, against an exported head:
+RESULT          : TAMPERED  (tail_truncated)
+  checkpoint recorded head at seq 2, the log now ends at seq 1:
+  1 entries removed from the tail
+```
+
+So export one, and keep it where the database role cannot write:
+
+```bash
+python -m triage.audit checkpoint --out head.json --note "nightly"
+python -m triage.audit verify --checkpoint head.json
+```
+
+Its strength is entirely a property of where that file goes, which this
+repository cannot decide — the command says so rather than implying otherwise.
+
+### The console API
+
+```bash
+python -m triage.api          # refuses to start without API_ANALYST_TOKEN
+```
+
+| Route | Scope |
+|---|---|
+| `GET /healthz` | none |
+| `GET /incidents`, `GET /incidents/{id}` | read |
+| `POST /incidents/{id}/plan/approve` | approve |
+| `POST /incidents/{id}/plan/reject` | approve |
+| `POST /incidents/{id}/plan/execute` | approve |
+| `GET /audit`, `GET /audit/verify` | read |
+| `POST /audit/checkpoint` | approve |
+| `GET /metrics` | read |
+
+**Three credentials, not one.** `API_ANALYST_TOKEN` reads,
+`API_APPROVAL_TOKEN` approves and rejects, `API_SENIOR_TOKEN` approves actions
+against protected assets. A read-only console cannot authorise a domain
+controller's isolation, and the tests assert that directly.
+
+Fail-closed: no `API_ANALYST_TOKEN` and every endpoint returns 503 rather than
+serving open; no `CAPABILITY_SECRET` and `/plan/execute` returns 503 saying so,
+rather than letting every execution refuse with a misleading "no approval".
+
+The API never accepts a plan hash from the client — it approves the incident's
+current stored plan and computes the hash itself. A client that could name the
+hash could approve a plan it had never been shown.
+
+CORS is open to `API_CORS_ORIGINS` (the Next.js console) and nothing else.
+
+---
+
 ## Testing
 
 ```bash
-make test          # 1088 tests
+make test          # 1428 tests
 make lint
 ```
 
@@ -632,7 +906,13 @@ may already have been triaged. Replaying ten times leaves the store unchanged.
 - [x] **4 — LangGraph triage.** Severity, confidence and cited evidence per
       incident; citation validation with one retry then escalation; the
       confidence penalty; the auto-close gate; Langfuse traces; evals.
-- [ ] 5 — Containment planner, dry-run playbooks, approval API, hash-chained audit log
+- [x] **5 — Containment planner, dry-run playbooks, approval API, hash-chained
+      audit log.** Typed tool registry, dry-run-only `response` MCP server,
+      plan validation in code, protected-asset flagging, single-use approvals
+      bound to the plan hash, a simulated executor behind a capability token,
+      an append-only chain enforced by a database trigger, `/audit/verify`,
+      checkpoint export, and the console API. The S3/object-lock mirror is
+      **not verified** — see [D64](DECISIONS.md).
 - [ ] 6 — Next.js analyst console
 - [ ] 7 — Dashboards, live failure-path demo, eval report, deploy, demo script
 
@@ -688,9 +968,31 @@ src/triage/
   llm/
     gateway.py              the ONLY egress to a model: LiteLLM over HTTP
     fake.py                 deterministic stand-ins; no key, no network
+  respond/
+    tools.py                the typed registry; DRY RUN unless given a token
+    capability.py           HMAC capability tokens; only the executor mints
+    sandbox.py              the simulated estate; records, never acts
+    protected.py            domain controllers, critical servers, analysts
+    models.py               Plan / PlannedAction / Approval / Execution
+    planner.py              proposes containment; validates targets IN CODE
+    executor.py             refuses without an approval for THIS plan hash
+    repository.py           Postgres + in-memory plan/approval stores
+    server.py               the `response` MCP server (stdio, dry run only)
+    __main__.py             plan / show / approve / reject / execute / sandbox
+  audit/
+    chain.py                canonical JSON, SHA-256 chain, verify_chain
+    models.py               AuditEntry / Checkpoint; payload hygiene
+    repository.py           append-only log; advisory-locked appends
+    __main__.py             migrate / verify / checkpoint / tail / show
+  api/
+    app.py                  the console API; approve, reject, execute, audit
+    security.py             three bearer scopes: read / approve / senior
+    __main__.py             uvicorn runner; refuses to start without a token
   tracing.py                Langfuse wrapper; every method swallows its own errors
 migrations/0001_incidents.sql  incidents, alerts, entities, techniques, timeline
 migrations/0002_triage.sql     triage results, evidence, validation errors
+migrations/0003_audit.sql      the audit log: REVOKE + trigger + no-fork index
+migrations/0004_respond.sql    plans, actions, approvals, executions
 evals/run.py                labelled-dataset eval; --live or deterministic fake
 tools/generate_dataset.py   deterministic attack + ground truth
 tools/build_attack_bundle.py  local ATT&CK STIX bundle
@@ -698,6 +1000,7 @@ tools/record_fixtures.py    intel fixtures for every dataset indicator
 tools/intel_demo.py         CLI lookup, with --fail to force a degraded path
 tools/verify_milestone1.py  end-to-end check against the live stack
 tools/correlation_quality.py  precision/recall/ARI vs the ground truth
+tools/probe_object_lock.py  does this store ENFORCE object lock? exits 1 if not
 data/                       generated dataset + ATT&CK bundle (committed)
 fixtures/intel/             recorded intel responses (committed)
 docs/plan.md                the plan this is built against
@@ -718,4 +1021,15 @@ python tools/verify_milestone1.py                        # prove ingest landed
 python -m triage.correlate rebuild                       # alerts -> incidents
 python -m triage.correlate show                          # the attack timeline
 python tools/correlation_quality.py                      # score the grouping
+
+# milestone 4-5: triage, then containment behind the approval gate
+python -m triage.assess migrate && python -m triage.audit migrate
+python -m triage.assess run --live                       # verdicts with citations
+python -m triage.respond plan --all --live               # plans + dry runs
+python -m triage.respond execute INC-...                 # REFUSED: no approval
+python -m triage.respond approve INC-... --approver analyst:you@gamma.local
+python -m triage.respond execute INC-...                 # runs, in the sandbox
+python -m triage.audit tail                              # the whole trail
+python -m triage.audit checkpoint --out head.json
+python -m triage.audit verify --checkpoint head.json     # INTACT
 ```

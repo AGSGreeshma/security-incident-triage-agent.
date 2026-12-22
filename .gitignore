@@ -27,3 +27,10 @@ out/
 
 # Eval + run outputs (milestone 4/7)
 evals/out/
+
+# Exported audit checkpoints. The head hash itself is not secret, but a
+# checkpoint committed into the repository it attests is worthless as an
+# external witness - the point is that it lives somewhere the database role
+# cannot reach. See DECISIONS D64.
+head.json
+*.checkpoint.json

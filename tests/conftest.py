@@ -18,7 +18,17 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
+from triage.db.pool import configure_event_loop  # noqa: E402
 from triage.schemas.ground_truth import GroundTruth  # noqa: E402
+
+# Selects the selector event loop on Windows, before pytest-asyncio builds one.
+#
+# Python's default loop on Windows is ProactorEventLoop and psycopg's async
+# mode refuses to run on it, so without this every Postgres-backed test skips
+# with "not reachable" on a machine where Postgres is running perfectly well -
+# a false negative that hides exactly the tests that cannot be faked. No-op
+# off Windows.
+configure_event_loop()
 
 BASE_TIME = datetime(2026, 3, 14, 9, 0, 0, tzinfo=UTC)
 SEED = 20260314

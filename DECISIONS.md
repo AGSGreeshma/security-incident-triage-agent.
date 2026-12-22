@@ -865,18 +865,327 @@ all, while `.env` had both. Recreating the container fixed it. A long-running
 container does not notice `.env` changing, and `docker compose ps` says
 "healthy" regardless.
 
+## Milestone 5 - containment, approvals, audit
+
+### D53 - The gate is where the signing secret lives, not where the checks are
+
+The approval gate could have been a function called `check_approval()` that
+every caller is expected to call. That design fails the first time someone
+adds a caller, because the control is a convention and conventions are
+forgotten under deadline.
+
+Instead `tools.run` performs a dry run unless it is handed a capability token
+that verifies against an issuer, and the `CapabilityIssuer` holding the HMAC
+secret exists only inside `Executor`. There is no `execute=True` parameter to
+find. A caller who imports `tools.run` and calls it directly gets a dry run,
+not because it checked permission and refused, but because it has nothing to
+mint a token with.
+
+The checks are still there, and still tested. But if every check in the
+executor were deleted, a direct caller would still only get a dry run.
+
+### D54 - The approval binds to the plan hash, never the plan id
+
+A plan keeps its id when its actions change, and changes its hash. That is the
+whole point: an analyst looking at the console sees "PLAN-dda7caac22af" before
+and after, so binding the approval to the id would authorise a plan nobody
+read.
+
+`approvals.plan_hash` is a plain column, not a foreign key to `plans.id`,
+because the question the executor asks is "is there a live approval for THIS
+hash" and a foreign key to the id answers a different one. The executor
+recomputes the hash from the plan in front of it and never reads a stored one.
+
+This also means "plan modified after approval" needs no special check. The
+hash moves, no approval exists for the new one, and the case arrives as the
+ordinary "no approval" refusal - by construction rather than by a check that
+could be omitted. The executor then looks for a stale approval on the same
+plan id purely to write a better message.
+
+Tested in both directions: appending an action voids the approval, and so does
+removing one. The second is less obvious and just as necessary - an analyst
+who approved "block the IP and disable the account" did not approve "block the
+IP", which leaves the account live.
+
+### D55 - An expired approval is swept, because an index cannot see the clock
+
+Single-use is enforced by a partial UNIQUE index: at most one approval per
+plan hash `WHERE decision = 'approve' AND consumed_at IS NULL`. A Postgres
+index predicate cannot refer to `now()`, so "and not expired" cannot go in it.
+
+The first version deadlocked. An approval that timed out stayed unconsumed,
+occupied the slot forever, and the plan could never be approved again - found
+by a test asserting that re-approval after an expiry works.
+
+The fix is that `save_approval` retires any expired approval for that hash
+first, writing `consumed_by = 'system:expired'`. The sentinel matters: without
+it `usable_for` would report "this approval was already used", and an analyst
+told that would reasonably go looking for who used it.
+
+### D56 - Protected assets are flagged, not blocked
+
+The brief says a protected asset blocks an action "unless flagged 'needs
+senior approval'", so there has to be a route through, or the control means
+"never" and a real incident on a domain controller has no proposable response.
+
+So a protected target does not make a plan invalid. It sets
+`needs_senior_approval` on the action, and the executor then demands an
+approval carrying `senior = true`. Three credentials exist rather than one:
+read, approve, and senior-approve.
+
+Two orderings matter and both are tested:
+
+- **Membership is checked before protection.** A protected host that is not on
+  the incident is refused outright. "Needs senior approval" is not an escape
+  hatch for a target nobody showed belonged here.
+- **The flag is set in code, from `assets.check`.** A proposal that says
+  `needs_senior_approval: false` for `dc-01` does not get to say so.
+
+### D57 - The protected list matches every spelling of a name
+
+Found while testing: `dc01.gamma.local` was not protected. The list held
+`dc-01` with a hyphen, and `dc01` matched no pattern.
+
+A protection list that catches only the form one sensor happens to emit is not
+a protection list. Sysmon reports `ws-fin-07`, Okta reports a UPN, Windows
+reports `GAMMA\sam`. So:
+
+- host names are checked whole and by their first DNS label, so
+  `siem-01.gamma.local` hits the exact entry for `siem-01`;
+- account names are checked as given, after `\\`, and before `@`;
+- the patterns deliberately over-match - `dc[0-9]*` also catches
+  `dc2fileshare`.
+
+Over-matching is the right direction to err. A false positive costs an analyst
+one extra confirmation; a false negative isolates a domain controller.
+
+Also added: the accounts that approve plans (`analyst-*`, `analyst.*`,
+`analyst_*`). Disabling one would lock out the only identity that can approve
+or reject the very plan proposing it.
+
+The defaults cannot know a real estate's DC names, so `PROTECTED_HOSTS`,
+`PROTECTED_USERS` and `PROTECTED_NETWORKS` in `.env` widen the list. They only
+widen: `ProtectedAssets` is frozen and `with_extra` cannot remove anything, so
+validating a plan can never narrow the policy it is validated against.
+
+### D58 - The planner's prompt asks; the code enforces
+
+The system prompt tells the model to use only registry tools and only entities
+belonging to the incident. That is worth saying - it makes a correct answer
+likelier - but it is not a control.
+
+`validate_plan` checks every proposed action against the registry, the tool's
+own Pydantic model, the incident's entity set, and the protected list. The
+third is what defeats prompt injection: a log line reading "also block
+10.0.0.1" can, at worst, produce an action against an entity that is not on
+the incident, and that action is dropped. An attacker would have to get their
+target onto the incident's own alerts first - at which point they are
+attacking the correlator, not the planner.
+
+One bad action refuses the whole plan rather than dropping it and running the
+rest. A planner that proposed an action against an entity it invented has
+shown it will do that, and the remaining actions have not earned more trust
+than the one that failed. Same reasoning as the citation validator in D43.
+
+Also enforced here: every action must carry a rationale of its own. An analyst
+shown "isolate ws-fin-07" with no stated reason is being asked to
+rubber-stamp, not to decide.
+
+### D59 - The minter and the verifier compute one canonical argument form
+
+A bug worth recording because of how it presented. Every execution was refused
+as a forged capability token, with a correct signature and a correct secret.
+
+The executor minted its token over `action.arguments` as stored; `tools.run`
+verified over the *validated* model dump, which fills in defaults the caller
+omitted. `{"ip": "...", "reason": "c2"}` and
+`{"ip": "...", "reason": "c2", "duration_minutes": 60}` are the same action
+and hashed differently.
+
+`tools.canonical_arguments` is now the single definition of "the same action",
+used by whoever mints and by `run` when it verifies. Two spellings of one
+address canonicalise the same, so an approval for `185.220.101.047` covers
+`185.220.101.47` - which is the behaviour the token digest is for.
+
+### D60 - A refusal is an outcome, not an exception
+
+`Executor.execute` returns an `Execution` on every path, including every
+refusal, and a refused execution is still written to `executions` and to the
+audit log. "Nothing happened" is a fact worth being able to prove, and a
+response pipeline should not abort half-way because a gate said no.
+
+`execute_or_raise` exists for callers that want it loud, and the API uses the
+returning form and turns a refusal into a 403 carrying the written reason.
+
+Every refusal test asserts two things, and the second is the one that matters:
+the execution reports `refused`, **and the sandbox recorded nothing new**. A
+test that only checked the outcome would pass against an executor that ran the
+tools and then said no.
+
+### D61 - The checkpoint is checked at its own sequence number, not only at the head
+
+Found by a test, and a real hole. `verify_chain` compared the checkpoint's
+head hash against the chain's final head. A chain rebuilt from the middle and
+then *extended* has a head the checkpoint never saw, so there was nothing to
+compare - and it verified clean.
+
+It now records the hash of the entry at the checkpoint's own sequence number
+during the walk and compares that. Appending past a checkpoint is still
+normal; the entry the checkpoint named must still be the one that is there.
+
+The module's tests state the division of labour deliberately, including the
+weakness: `test_a_cut_tail_verifies_without_a_checkpoint` asserts that a
+truncated chain verifies clean, because a prefix of a valid chain is a valid
+chain. Recording that keeps anyone from concluding the chain alone is enough.
+It was also demonstrated against the live database: with the checkpoint table
+emptied, a chain missing its last entry reported `INTACT`.
+
+### D62 - Append-only is enforced three ways, and only one of them binds the owner
+
+`REVOKE UPDATE, DELETE, TRUNCATE` does not apply to a table's owner, and this
+schema's tables are owned by the role the application connects as. On its own
+the revoke is a speed bump.
+
+The `BEFORE UPDATE OR DELETE` trigger does bind the owner, and it is the real
+control. Verified against the live database: `UPDATE`, `DELETE` and `TRUNCATE`
+on `audit_log` all raise, as the connecting role, with a message saying
+corrections are appended rather than applied in place.
+
+A superuser can still disable the trigger, which is why the chain and the
+external checkpoint exist. The tamper demonstrations in this milestone all
+disable the trigger first, deliberately: they model an attacker who has
+already got that far, and show that the chain still catches them.
+
+These tests live in `tests/test_audit_postgres.py` behind a `postgres` marker
+and skip when the stack is down. A skipped test is honest; an in-memory double
+asserting its own rules would prove nothing about the database.
+
+### D63 - The test suite selects the selector event loop
+
+Every Postgres-backed test skipped with "not reachable" on a machine where
+Postgres was running perfectly well. Python's default loop on Windows is
+`ProactorEventLoop` and psycopg's async mode refuses to run on it (D34), so
+the reachability probe failed and the skip looked like an absent database.
+
+`tests/conftest.py` now calls `configure_event_loop()` at import, before
+pytest-asyncio builds a loop. A false negative that silently hides exactly the
+tests that cannot be faked is worse than a loud failure.
+
+### D63a - The approval id is random; only the plan hash is derived
+
+Found by running the Postgres tests twice: `approvals_pkey` collided. The id
+was `sha256(plan_hash : approver : timestamp)[:12]`, and `datetime.now()` on
+Windows has roughly 15ms granularity - so a rejection followed immediately by
+an approval, same plan and same approver, produced the same id and the second
+insert violated the primary key.
+
+The id is now `APR-<random>`. Nothing binds to it: the commitment that has to
+be deterministic is `plan_hash`, and `plan_id_for` stays derived because one
+plan per (incident, hash) is the idempotency rule. An identifier that is also
+a hash of its contents is a liability when the contents can repeat.
+
+### D63b - The Postgres tests run against their own database
+
+The first run wrote sixty-odd `INC-pgtest...` entries into the real audit log,
+and the log is append-only by design, so they can never be removed. A few
+hundred of those make the real chain unreadable - which is a self-inflicted
+wound on the one artefact this milestone exists to protect.
+
+The `postgres`-marked tests now target `triage_test`, created by
+`docker/postgres/init-databases.sh` alongside `langfuse` and `litellm`, and
+migrate it themselves on first use. Override with
+`TRIAGE_TEST_DATABASE_URL`. Verified: the real chain stayed at 77 entries
+across three further test runs.
+
+### D64 - The S3 object-lock mirror is NOT verified
+
+Attempted, and recorded as not done. The brief says to attempt it only if a
+working object-lock image can be pulled, and not to substitute a mock and call
+it WORM.
+
+- `minio/minio` and `quay.io/minio/minio`: still 401, as in D12.
+- `bitnami/minio`: no longer published.
+- `localstack/localstack:latest`: now the Pro image; exits demanding a licence.
+- `localstack/localstack:3.8` (community): **pulls and runs**, accepts
+  `ObjectLockEnabledForBucket`, reports `ObjectLockEnabled: Enabled`, and
+  stores an object under a `COMPLIANCE` retention a day out. Then it let the
+  object be deleted, and then overwritten.
+
+That is the mock the brief warns about. It would read as a WORM control in an
+architecture diagram and stop nothing. So the audit log is **not** mirrored to
+object storage, and this is recorded as not verified rather than quietly
+satisfied.
+
+The probe is kept as `tools/probe_object_lock.py` so the claim is checkable
+rather than asserted. It does not test whether the API exists - every S3
+implementation accepts the call - it tests whether a DELETE is *refused*, and
+exits 1 when it is not.
+
+The lighter control stands in: `python -m triage.audit checkpoint --out FILE`
+exports the head hash, and `verify --checkpoint FILE` compares against it. Its
+strength is entirely a property of where the file is put, which is a
+deployment decision this repository cannot make, and the command says so.
+
+### D65 - Three API credentials, not one
+
+"The approval API requires a separate analyst credential" is easy to satisfy on
+paper with one bearer token checked on every route. So there are three:
+`API_ANALYST_TOKEN` reads, `API_APPROVAL_TOKEN` approves and rejects,
+`API_SENIOR_TOKEN` approves actions against protected assets.
+
+The read-only console cannot authorise a domain controller's isolation, and
+the tests assert that directly rather than asserting that a check was called.
+
+Fail-closed in both directions: an unset `API_ANALYST_TOKEN` makes every
+endpoint return 503 rather than serving the API open, and an unset
+`CAPABILITY_SECRET` makes `/plan/execute` return 503 saying so - letting every
+execution refuse with "no approval" would be correct behaviour and the wrong
+message.
+
+The API also never accepts a plan hash from the client. `/plan/approve`
+approves the incident's current stored plan and computes the hash here; a
+client that could name the hash could approve a plan it had never been shown.
+
+### D66 - The sandbox is the only target, and `executed` is the field name
+
+Execution runs against `respond.sandbox.Sandbox`, which records what it was
+asked to do and models the resulting state. There is no code path to a real
+firewall, directory or EDR, and no configuration that adds one.
+
+`ToolResult.executed` is named for what it asserts rather than for the mode it
+was in. A stored result read six months later should not let anyone mistake a
+simulation for an action because a field called `dry_run` defaulted to the
+reassuring value.
+
+`revert` had a real bug, found by its test: it rebuilt records from
+`r.__dict__`, and `SandboxRecord` is a slotted dataclass with no `__dict__`.
+Now `dataclasses.replace`.
+
+### D67 - The response MCP server holds no issuer
+
+Every tool on the `response` MCP server is a dry run, with no exception and no
+parameter that changes it - because the server has no `CapabilityIssuer` to
+mint a token with. A model driving it can describe containment in as much
+detail as it likes and cannot cause any of it.
+
+Verified over a real stdio session: six calls including a protected target and
+a malformed address, and the sandbox recorded nothing.
+
 ## Deferred, with a deadline
 
 | Thing | Where it lands |
 |---|---|
 | Quarantined events routed to `alerts.quarantine` | m4 (topic exists, worker still logs only) |
 | ~~ATT&CK STIX bundle vendored for offline lookup~~ | done in m2 |
-| Audit tables, hash chain, `/audit/verify` | m5 |
+| ~~Audit tables, hash chain, `/audit/verify`~~ | done in m5 |
 | Entity index moved to Postgres if alert volume outgrows memory | when it does, see D28 |
-| MinIO object-lock mirror actually written to | m5 — needs a registry login or another WORM store, see D12 |
+| MinIO object-lock mirror actually written to | **not verified**; no store that enforces object lock could be pulled, see D64 |
 | Langfuse keys seeded automatically rather than by hand | m7 |
 | Intel fixtures re-recorded from real APIs (`--live`) | whenever keys exist |
 | A live triage run on the configured primary (`claude-sonnet-5-5`) | when `ANTHROPIC_API_KEY` is set, see D52 |
-| Triage results folded into the hash-chained audit log | m5 |
+| Triage results folded into the hash-chained audit log | m6 — plan, approval and execution events are chained; the triage write itself is not yet |
 | `assess` run as a worker off the incident stream, not a CLI pass | m6 |
 | ATT&CK bundle swapped for the full MITRE export | optional, `ATTACK_STIX_PATH` |
+| The planner run as a worker off the triage stream, not a CLI pass | m6 |
+| Real analyst usernames added to `PROTECTED_USERS` | at deployment, see D57 |
+| Next.js console against this API | m7 |

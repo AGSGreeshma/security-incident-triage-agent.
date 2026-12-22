@@ -80,6 +80,40 @@ class Settings(BaseSettings):
     minio_root_password: str = ""
     audit_bucket: str = "triage-audit"
 
+    # Containment (milestone 5)
+    #: HMAC key the executor signs capability tokens with. Empty means no
+    #: executor can be constructed, which fails closed: with no secret there
+    #: is nothing to mint a token with and every tool stays a dry run.
+    capability_secret: str = ""
+    #: Comma-separated extra protected targets, added to the built-in lists.
+    #: These are per-estate - the defaults cannot know your DC names - so put
+    #: the real ones here. See src/triage/respond/protected.py.
+    protected_hosts: str = ""
+    protected_users: str = ""
+    protected_networks: str = ""
+    #: Minutes an approval stays valid. Short on purpose: an approval is a
+    #: statement about the estate as it was when the analyst looked at it.
+    approval_ttl_minutes: int = 15
+
+    # Console API (milestone 5)
+    api_host: str = "127.0.0.1"
+    api_port: int = 8080
+    #: Bearer token for read endpoints. Empty disables the API entirely rather
+    #: than serving it open.
+    api_analyst_token: str = ""
+    #: A SEPARATE credential for approving and rejecting plans. Deliberately
+    #: not the read token: the thing that can look at an incident must not, by
+    #: default, be the thing that can authorise containment of it.
+    api_approval_token: str = ""
+    #: A third, for approving actions against protected assets.
+    api_senior_token: str = ""
+    #: The analyst identity recorded against approvals made with
+    #: api_approval_token. Must begin "analyst:".
+    api_analyst_identity: str = "analyst:console@gamma.local"
+    api_senior_identity: str = "analyst:senior@gamma.local"
+    #: Comma-separated origins for the Next.js console.
+    api_cors_origins: str = "http://localhost:3001,http://127.0.0.1:3001"
+
     # Behaviour
     response_dry_run: bool = True
     log_level: str = "INFO"

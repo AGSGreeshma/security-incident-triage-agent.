@@ -337,6 +337,51 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
+  # The analyst console API. Behind a profile because it needs credentials
+  # that have no safe default: with API_ANALYST_TOKEN unset it answers 503 to
+  # everything rather than serving open, and with CAPABILITY_SECRET unset
+  # nothing can execute. Start it with:
+  #
+  #   docker compose --profile api up -d api
+  #
+  # Bound to 127.0.0.1 on the host. This API can authorise containment; it is
+  # not something to expose on 0.0.0.0 by default.
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: triage/ingest:0.1.0
+    container_name: triage-api
+    command: ["python", "-m", "triage.api", "--host", "0.0.0.0", "--port", "8080"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-triage}:${POSTGRES_PASSWORD:-triage-local-dev}@postgres:5432/${POSTGRES_DB:-triage}
+      CAPABILITY_SECRET: ${CAPABILITY_SECRET:-}
+      APPROVAL_TTL_MINUTES: ${APPROVAL_TTL_MINUTES:-15}
+      PROTECTED_HOSTS: ${PROTECTED_HOSTS:-}
+      PROTECTED_USERS: ${PROTECTED_USERS:-}
+      PROTECTED_NETWORKS: ${PROTECTED_NETWORKS:-}
+      API_ANALYST_TOKEN: ${API_ANALYST_TOKEN:-}
+      API_APPROVAL_TOKEN: ${API_APPROVAL_TOKEN:-}
+      API_SENIOR_TOKEN: ${API_SENIOR_TOKEN:-}
+      API_ANALYST_IDENTITY: ${API_ANALYST_IDENTITY:-analyst:console@gamma.local}
+      API_SENIOR_IDENTITY: ${API_SENIOR_IDENTITY:-analyst:senior@gamma.local}
+      API_CORS_ORIGINS: ${API_CORS_ORIGINS:-http://localhost:3001,http://127.0.0.1:3001}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    profiles: ["api"]
+    restart: unless-stopped
+    logging: *default-logging
+
 volumes:
   redpanda-data:
   opensearch-data:

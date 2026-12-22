@@ -9,7 +9,9 @@ endif
 .PHONY: help setup dataset test lint fmt up up-ui down logs ps replay dry-run verify clean \
 	migrate migrate-check correlate correlate-dry incidents timeline correlate-worker quality replay-correlate \
         attack fixtures fixtures-check intel-demo intel-demo-fail intel-server \
-        triage-migrate triage triage-live triage-show triage-list eval eval-live eval-degraded
+        triage-migrate triage triage-live triage-show triage-list eval eval-live eval-degraded \
+        audit-migrate audit-verify audit-tail audit-checkpoint response-server \
+        plan plan-show plan-approve plan-execute sandbox tools api worm-probe
 
 help:
 	@echo "setup     create .venv and install the package (editable, with dev extras)"
@@ -34,6 +36,19 @@ help:
 	@echo "eval             labelled-dataset eval, fake model, no network"
 	@echo "eval-live        the same eval through the gateway (costs money)"
 	@echo "eval-degraded    the same eval with every intel source forced down"
+	@echo "audit-migrate    apply the audit + containment migrations (0003, 0004)"
+	@echo "audit-verify     walk the hash chain: make audit-verify [CHECKPOINT=head.json]"
+	@echo "audit-tail       the recent audit entries"
+	@echo "audit-checkpoint export the head hash to head.json (keep it off this host)"
+	@echo "tools            list the containment tools and their blast radius"
+	@echo "response-server  run the response MCP server on stdio (dry run only)"
+	@echo "plan             propose containment for every needs_action incident"
+	@echo "plan-show        a plan, its approvals and executions: make plan-show INCIDENT=INC-..."
+	@echo "plan-approve     approve one: make plan-approve INCIDENT=INC-... APPROVER=analyst:you@..."
+	@echo "plan-execute     run an approved plan against the sandbox"
+	@echo "sandbox          what the simulated environment holds"
+	@echo "api              run the console API (needs API_ANALYST_TOKEN)"
+	@echo "worm-probe       is there a store that ENFORCES object lock? exits 1 if not"
 	@echo "clean     stop the stack and delete its volumes"
 
 setup:
@@ -159,6 +174,55 @@ eval-degraded:
 # Rebasing at speed compresses event time and over-links. See DECISIONS D29.
 replay-correlate:
 	$(PY) replay.py --file data/alerts.ndjson --speed 1000 --no-rebase
+
+# --- milestone 5: containment, approvals, audit ---------------------------
+
+audit-migrate:
+	$(PY) -m triage.audit migrate
+
+# CHECKPOINT is optional but it is the whole point: without an external head
+# hash a truncated tail verifies clean. See DECISIONS D61, D64.
+audit-verify:
+	$(PY) -m triage.audit verify $(if $(CHECKPOINT),--checkpoint $(CHECKPOINT),)
+
+audit-tail:
+	$(PY) -m triage.audit tail --limit 40
+
+audit-checkpoint:
+	$(PY) -m triage.audit checkpoint --out head.json --note "make audit-checkpoint"
+
+tools:
+	$(PY) -m triage.respond tools
+
+# Dry run only: this server holds no capability issuer, so it has nothing to
+# mint an execution token with.
+response-server:
+	$(PY) -m triage.respond.server
+
+plan:
+	$(PY) -m triage.respond plan --all --live
+
+plan-show:
+	$(PY) -m triage.respond show $(INCIDENT)
+
+# APPROVER is required and has no default. A default analyst would be an
+# identity nobody chose, recorded as if they had.
+plan-approve:
+	$(PY) -m triage.respond approve $(INCIDENT) --approver $(APPROVER) $(if $(SENIOR),--senior,)
+
+plan-execute:
+	$(PY) -m triage.respond execute $(INCIDENT) --requested-by $(APPROVER)
+
+sandbox:
+	$(PY) -m triage.respond sandbox
+
+api:
+	$(PY) -m triage.api
+
+# Exits 1 when the store accepts the object-lock API and ignores it, which is
+# what every store tried so far does. See DECISIONS D64.
+worm-probe:
+	$(PY) tools/probe_object_lock.py --endpoint $(if $(ENDPOINT),$(ENDPOINT),http://localhost:9000)
 
 clean:
 	docker compose down -v
