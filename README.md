@@ -287,7 +287,7 @@ repo, not from a response, so they are trusted enough to show.
 ## Testing
 
 ```bash
-make test          # 476 tests
+make test          # 480 tests
 make lint
 ```
 

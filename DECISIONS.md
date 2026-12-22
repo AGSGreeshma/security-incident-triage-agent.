@@ -284,6 +284,25 @@ operator needs to see, so it is left to fail.
 
 ---
 
+### D22 - Healthchecks must use a binary the image actually ships
+
+**Chose:** the LiteLLM healthcheck probes the endpoint with `python -c
+urllib.request`, not `curl`.
+
+**Why:** the LiteLLM image ships no `curl`, so the original check failed with
+`curl: not found` on every run and the container sat `unhealthy` for 15 hours
+while `/health/liveliness` was answering 200 the whole time. Nothing yet gates
+on that status, so nothing broke - but milestone 4 routes every LLM call
+through this gateway, and a `depends_on: condition: service_healthy` against a
+check that can never pass would have deadlocked startup.
+
+**Rule going forward:** a healthcheck is tested by reading
+`docker inspect <c> --format '{{json .State.Health}}'`, not by assuming a
+green `docker compose up`. A probe that cannot run is worse than no probe: it
+reports failure where there is none, which trains you to ignore the column.
+
+---
+
 ## Deferred, with a deadline
 
 | Thing | Where it lands |
