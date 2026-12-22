@@ -237,7 +237,12 @@ def _okta(event: Mapping[str, Any]) -> dict[str, Any]:
         "rule": event_type,
         "rule_id": f"okta:{event_type}",
         "severity": parse_severity(event.get("severity"), default=Severity.LOW),
-        "host": None,
+        # Okta's System Log carries a `device` object for enrolled devices.
+        # Dropping it cost correlation the link between a user's sign-in and
+        # everything else happening on the machine they signed in from - see
+        # DECISIONS D35. Absent for unmanaged clients, which is why it is
+        # optional rather than required.
+        "host": normalize_host(_get(event, "device", "name")),
         "user": normalize_user(_get(event, "actor", "alternateId")),
         "src_ip": _get(event, "client", "ipAddress"),
         "dst_ip": None,

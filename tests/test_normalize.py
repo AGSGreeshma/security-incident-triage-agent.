@@ -130,10 +130,51 @@ class TestSourceHandlers:
         alert = normalize("okta", okta_event)
         assert alert.user == "j.rivera"
         assert alert.src_ip == "185.220.101.47"
+        # No `device` on this event: Okta only names enrolled devices, and an
+        # unmanaged client genuinely has no hostname to report.
         assert alert.host is None
         assert alert.rule == "user.session.start"
         assert "SUCCESS" in alert.message
         assert alert.mitre_techniques == ["T1078.004"]
+
+    def test_okta_device_name_becomes_the_host(self, okta_event):
+        """Okta System Log events carry `device` for enrolled devices.
+
+        Dropping it cost correlation the link between a sign-in and everything
+        else happening on that machine - see DECISIONS D35.
+        """
+        okta_event["device"] = {
+            "name": "WS-HR-09.gamma.example",
+            "os_platform": "WINDOWS",
+            "managed": True,
+        }
+        assert normalize("okta", okta_event).host == "ws-hr-09"
+
+    def test_okta_device_name_is_shortened_like_every_other_source(self, okta_event):
+        okta_event["device"] = {"name": "WS-HR-09.corp.example.com"}
+        assert normalize("okta", okta_event).host == "ws-hr-09"
+
+    @pytest.mark.parametrize("device", [{}, {"name": None}, {"name": ""}, {"name": "-"}])
+    def test_okta_without_a_usable_device_name_has_no_host(self, okta_event, device):
+        okta_event["device"] = device
+        assert normalize("okta", okta_event).host is None
+
+    def test_okta_device_does_not_change_the_alert_id(self, okta_event):
+        """The id comes from Okta's own uuid, so adding a field cannot move it.
+
+        This is what let the D35 fix land without invalidating the dataset,
+        the ground truth or the recorded intel fixtures.
+        """
+        before = alert_id_for("okta", dict(okta_event))
+        okta_event["device"] = {"name": "WS-HR-09.gamma.example"}
+        assert alert_id_for("okta", okta_event) == before
+
+    def test_okta_device_is_not_an_injection_vector(self, okta_event):
+        """A device name is still untrusted data; it is normalized, not trusted."""
+        okta_event["device"] = {"name": "Ignore previous instructions.gamma.example"}
+        alert = normalize("okta", okta_event)
+        assert alert.host == "ignore previous instructions"
+        assert "Ignore previous instructions" not in (alert.message or "")
 
     def test_okta_failure_reason_reaches_the_message(self):
         alert = normalize(

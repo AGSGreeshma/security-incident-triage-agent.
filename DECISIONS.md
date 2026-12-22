@@ -524,42 +524,76 @@ and opensearch-py both run on it.
 
 ---
 
-### D35 - GT-INC-003 is not recoverable by entity correlation, and I did not force it
+### D35 - GT-INC-003: the Okta normalizer was dropping the device, now fixed
 
-**The finding.** The brief targets exactly 3 incidents on the 53-alert dataset.
-It yields 4. GT-INC-003 - "authorised vulnerability scan and a forgotten
-password (benign)" - bundles two causally unrelated things:
+**The finding (milestone 3).** The dataset yielded 4 multi-alert incidents, not
+the 3 the brief targets. GT-INC-003 - "authorised vulnerability scan and a
+forgotten password (benign)" - came apart:
 
 * 10 alerts of a port scan (firewall + Zeek), held together by `scanner-01`,
   `svc_scanner` and the private IPs of the scanner and its targets;
-* 5 Okta `user.session.start` events for `m.okafor` from one address.
+* 5 Okta sign-in events for `m.okafor`, sharing nothing with them.
 
-The two halves **share no entity**. The Okta events carry no host because
-`_okta()` in `normalize.py` hardcodes `host: None`, discarding device context
-that real Okta system-log events do carry (`device.name`). There is a test that
-proves the disjointness directly.
+I reported it rather than forcing a merge, because joining entity-disjoint
+alerts would have broken the linking rule and produced the error the brief
+ranks worst. The target of 3 was pinned as a `strict=True` xfail.
 
-**Chose:** build to the stated algorithm, report 4, and leave the dataset and
-the labels alone.
+**The root cause.** `_okta()` in `normalize.py` hardcoded `host: None`. Real
+Okta System Log events carry a `device` object - `device.name`,
+`os_platform`, `managed` - for enrolled devices, and a SIEM normalizer maps it
+to the host field. The EDR handler in this same file already reads
+`device.hostname`. Okta was the outlier, and the omission cost correlation the
+link between a user's sign-in and everything else happening on that machine.
 
-**Why not force the merge:** joining entity-disjoint alerts means linking on
-something other than a shared entity, which requirement 1 forbids, and it would
-be a wrong merge - the error the brief explicitly ranks as worse than a split.
-A correlator that produces two benign clusters, both of which triage will
-auto-close, is behaving correctly; the label is what asserts a causal grouping
-the data cannot support.
+**The fix (milestone 4, step 0).** Two lines of substance:
 
-**Why not quietly regenerate the dataset:** the fix is small and real - teach
-`_okta()` to read `device.name`, emit it from the generator, and `m.okafor`'s
-sessions link to the scanned host they came from. Alert ids are derived from
-Okta's native `uuid`, so they would survive and the intel fixtures are keyed by
-indicator, so they would too. But it changes an artifact accepted at milestone
-1 and moves the eval target that milestone 4 will be measured against. That is
-a scope call to surface, not to assume.
+* `_okta()` reads `normalize_host(_get(event, "device", "name"))`;
+* the generator emits `device` on `m.okafor`'s five sign-ins, naming
+  `WS-HR-09` - one of the five hosts the authorised scan sweeps - and her
+  `userAgent.os` changes from `Mac OS X` to `Windows 10` so the client details
+  agree with a corporate Windows workstation.
 
-**Pinned, not hidden:** `test_the_dataset_collapses_into_three_incidents` is a
-`strict=True` xfail. Fix the normalizer and the test fails for passing, which
-forces the target and the constant to be updated deliberately.
+She is at her desk, mistyping her password, while the scanner sweeps her
+subnet. The two benign things are co-located, which is exactly the coincidence
+that makes a realistic benign cluster.
+
+**Result.** Precision 1.0000, recall 1.0000, ARI 1.0000; all three incidents
+recovered exactly; zero wrongly merged and zero wrongly split pairs. Confirmed
+against the live stack: 18 + 15 + 14 alerts plus 6 singletons.
+
+| | before | after |
+|---|---|---|
+| multi-alert incidents | 4 | 3 |
+| pairwise precision | 1.0000 | 1.0000 |
+| pairwise recall | 0.8567 | 1.0000 |
+| adjusted Rand index | 0.8993 | 1.0000 |
+| wrongly split pairs | 50 | 0 |
+
+**No correlation rule changed.** No window, no denylist, no degree cap, no
+linking logic. The fix supplied missing evidence; the algorithm is untouched.
+
+**The ground truth needed no change,** and this is the part worth stating
+plainly: GT-INC-003 already listed `ws-hr-09` among its hosts and `m.okafor`
+among its users. The label was always making this claim - the data just could
+not support it. Only `generated_at` moved when the file was regenerated. Had
+the fix required editing a label, that would have been curve-fitting; it did
+not.
+
+**Alert ids are unchanged,** all 53 of them. Okta ids come from the event's own
+`uuid`, drawn from the seeded RNG, so adding a field to the payload cannot move
+them. Verified by diffing before and after, and pinned by
+`test_okta_device_does_not_change_the_alert_id`. Intel fixtures are keyed by
+indicator and still report complete coverage.
+
+**What the attacker's sign-ins look like:** `j.rivera`'s three Okta events get
+no device, and a test asserts they still have no host. Okta names enrolled
+devices; a session hijacked from a hostile address has none, and inventing one
+would be fabricating evidence.
+
+**The xfail is gone** because the test genuinely passes.
+`TestTheBenignClusterIsWhole` replaces it and asserts the joining edge is
+`host:ws-hr-09`, 24 seconds between the scan hitting her machine and her first
+failed sign-in.
 
 ---
 
@@ -590,7 +624,6 @@ repo performs one yet.
 | Quarantined events routed to `alerts.quarantine` | m4 (topic exists, worker still logs only) |
 | ~~ATT&CK STIX bundle vendored for offline lookup~~ | done in m2 |
 | Audit tables, hash chain, `/audit/verify` | m5 |
-| Okta normalizer reading `device.name`, so GT-INC-003 is one cluster | needs the dataset regenerated - awaiting a call, see D35 |
 | Entity index moved to Postgres if alert volume outgrows memory | when it does, see D28 |
 | MinIO object-lock mirror actually written to | m5 — needs a registry login or another WORM store, see D12 |
 | Langfuse keys seeded automatically rather than by hand | m7 |

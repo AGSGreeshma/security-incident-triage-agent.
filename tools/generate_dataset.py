@@ -704,8 +704,17 @@ def build_incident_3(b: Builder) -> GroundTruthIncident:
                     },
                     "client": {
                         "ipAddress": "198.51.100.77",
-                        "userAgent": {"browser": "FIREFOX", "os": "Mac OS X"},
+                        "userAgent": {"browser": "FIREFOX", "os": "Windows 10"},
                         "geographicalContext": {"country": "GB", "city": "Manchester"},
+                    },
+                    # She is at her desk, on a host the authorised scan sweeps.
+                    # Okta reports the enrolled device; the normalizer reads it
+                    # into Alert.host, which is what ties this benign sign-in
+                    # trouble to the benign scan hitting the same machine.
+                    "device": {
+                        "name": f"WS-HR-09.{CORP_DOMAIN}",
+                        "os_platform": "WINDOWS",
+                        "managed": True,
                     },
                 },
             )
@@ -726,8 +735,13 @@ def build_incident_3(b: Builder) -> GroundTruthIncident:
                 },
                 "client": {
                     "ipAddress": "198.51.100.77",
-                    "userAgent": {"browser": "FIREFOX", "os": "Mac OS X"},
+                    "userAgent": {"browser": "FIREFOX", "os": "Windows 10"},
                     "geographicalContext": {"country": "GB", "city": "Manchester"},
+                },
+                "device": {
+                    "name": f"WS-HR-09.{CORP_DOMAIN}",
+                    "os_platform": "WINDOWS",
+                    "managed": True,
                 },
             },
         )

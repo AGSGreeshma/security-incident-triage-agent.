@@ -381,20 +381,24 @@ names every wrongly merged or split pair. On the 53-alert dataset:
 
 ```
 pairwise precision      : 1.0000
-pairwise recall         : 0.8567
-adjusted Rand index     : 0.8993
+pairwise recall         : 1.0000
+adjusted Rand index     : 1.0000
 wrongly MERGED pairs    : 0
+wrongly SPLIT pairs     : 0
 ```
 
-GT-INC-001 and GT-INC-002 come out **exactly** as labelled. GT-INC-003 splits
-into two, which is a dataset defect rather than a correlator defect: it bundles
-an authorised vulnerability scan with a user re-authenticating five times, and
-the two halves **share no entity**, because the Okta normalizer hardcodes
-`host: None` and discards the device context real Okta events carry. No
-entity-based correlator can join them, and forcing it would be the wrong-merge
-the brief says to avoid. `tests/test_correlate_quality.py` proves the
-disjointness and pins the target of 3 as a strict `xfail`, so fixing the
-normalizer trips the test rather than passing silently.
+All three labelled incidents are recovered **exactly**, with the six
+truth-unclustered alerts left as singletons.
+
+GT-INC-003 used to split in two. That was a normalizer defect, not a
+correlator one: `_okta()` hardcoded `host: None`, discarding the `device`
+object real Okta System Log events carry, so a user's sign-in shared no entity
+with the scan sweeping the very machine she was sitting at. Teaching the
+normalizer to read `device.name` joined them through `host:ws-hr-09`. No
+correlation rule changed and no label changed - the ground truth already listed
+`ws-hr-09` and `m.okafor` under GT-INC-003, so the fix supplied missing
+evidence for a claim the labels were already making. All 53 alert ids survived,
+because Okta ids come from the event's own `uuid`. See DECISIONS D35.
 
 ### Replay speed distorts correlation
 
@@ -402,7 +406,7 @@ normalizer trips the test rather than passing silently.
 live. The correlation window is 30 minutes of *event* time, so compressing
 event time changes what the window means: alerts an hour apart in the source
 arrive seconds apart and link. Measured here - 1x exact, 10x and above costs 18
-wrongly merged pairs, precision 1.000 to 0.943. Recall is untouched, because
+wrongly merged pairs, precision 1.000 to 0.951. Recall is untouched, because
 compression only ever adds edges.
 
 For a correlation demo, replay with `--no-rebase`:
@@ -416,7 +420,7 @@ python replay.py --file data/alerts.ndjson --speed 1000 --no-rebase
 ## Testing
 
 ```bash
-make test          # 783 tests, 1 xfail
+make test          # 795 tests
 make lint
 ```
 

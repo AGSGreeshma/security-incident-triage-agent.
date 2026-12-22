@@ -7,6 +7,7 @@ over the real 53-alert dataset and compare with ``data/ground_truth.json``.
 from __future__ import annotations
 
 import random
+from datetime import timedelta
 
 import pytest
 from correlation_quality import adjusted_rand_index, evaluate, render
@@ -19,10 +20,9 @@ from triage.normalize import normalize_envelope
 from triage.schemas.alert import Alert
 from triage.schemas.ground_truth import GroundTruth
 
-#: The number of multi-alert incidents the dataset actually yields. The brief
-#: targets 3; see ``TestTheBriefsTarget`` for why it is 4 and what would make
-#: it 3.
-EXPECTED_MULTI_ALERT_INCIDENTS = 4
+#: The brief's target, and what the dataset now yields: the three labelled
+#: incidents, each recovered exactly. See ``TestTheBenignClusterIsWhole``.
+EXPECTED_MULTI_ALERT_INCIDENTS = 3
 
 
 @pytest.fixture(scope="module")
@@ -53,16 +53,17 @@ class TestQualityOnTheDataset:
     def test_the_report_passes(self, report) -> None:
         assert report.ok
 
-    def test_recall_is_high(self, report) -> None:
-        assert report.recall > 0.85
+    def test_nothing_is_wrongly_split(self, report) -> None:
+        assert report.wrongly_split == []
+        assert report.recall == 1.0
 
-    def test_the_adjusted_rand_index_is_high(self, report) -> None:
-        assert report.ari > 0.85
+    def test_the_grouping_matches_the_labels_exactly(self, report) -> None:
+        assert report.ari == 1.0
+        assert len(report.exact_matches) == 3
 
-    def test_the_two_malicious_incidents_are_recovered_exactly(self, report) -> None:
-        """Both attack chains come out as the ground truth drew them."""
-        assert "GT-INC-001" in report.exact_matches
-        assert "GT-INC-002" in report.exact_matches
+    def test_all_three_incidents_are_recovered_exactly(self, report) -> None:
+        """Every labelled incident comes out as the ground truth drew it."""
+        assert sorted(report.exact_matches) == ["GT-INC-001", "GT-INC-002", "GT-INC-003"]
 
     def test_the_benign_cluster_is_never_merged_into_a_malicious_one(
         self, report, ground_truth: GroundTruth
@@ -111,35 +112,42 @@ class TestQualityOnTheDataset:
         assert "user:system" in report.suppressed_entities
 
 
-class TestTheBriefsTarget:
-    """The brief asks for exactly 3 incidents. The dataset yields 4.
+class TestTheBenignClusterIsWhole:
+    """GT-INC-003 was split until the Okta normalizer learned to read a device.
 
-    GT-INC-003 bundles two causally unrelated benign things - an authorised
-    vulnerability scan and a user repeatedly re-authenticating - and the two
-    halves share no entity, so no entity-based correlator can join them. The
-    Okta alerts carry no host because the normalizer hardcodes ``host: None``
-    for that source, discarding the device context real Okta events include.
+    The label always asserted that ``ws-hr-09`` and ``m.okafor`` belong to this
+    incident. The data could not support it: Okta events carried no host, so
+    her sign-in trouble shared no entity with the scan sweeping the very
+    machine she was sitting at. ``_okta()`` now reads ``device.name`` into
+    ``Alert.host`` - a field real Okta System Log events carry - and the two
+    halves link through ``host:ws-hr-09``, 24 seconds apart.
 
-    Forcing the merge would mean linking on something other than a shared
-    entity, which the brief's own rule forbids, and would be a wrong merge -
-    the error it says is worse than a split. So this is pinned as a known gap
-    rather than papered over.
+    No correlation rule changed, and no label changed. The fix supplied missing
+    evidence for a claim the ground truth was already making. See DECISIONS D35.
     """
 
-    def test_the_benign_cluster_splits_into_exactly_two_parts(self, report) -> None:
-        assert len(report.truth_breakdown["GT-INC-003"]) == 2
+    def test_the_benign_cluster_is_one_incident(self, report) -> None:
+        assert len(report.truth_breakdown["GT-INC-003"]) == 1
+        assert "GT-INC-003" in report.exact_matches
 
-    def test_the_two_halves_share_no_entity(
+    def test_the_okta_sign_ins_carry_the_host_they_came_from(
         self, alerts: list[Alert], ground_truth: GroundTruth
     ) -> None:
-        """The proof that no correlator could join them on this data."""
+        benign = next(i for i in ground_truth.incidents if i.id == "GT-INC-003")
+        by_id = {a.id: a for a in alerts}
+        okta = [by_id[a] for a in benign.alert_ids if by_id[a].source == "okta"]
+        assert okta
+        assert all(a.host == "ws-hr-09" for a in okta)
+
+    def test_the_two_halves_now_share_an_entity(
+        self, alerts: list[Alert], ground_truth: GroundTruth
+    ) -> None:
         from triage.correlate.entities import extract_entities
 
         benign = next(i for i in ground_truth.incidents if i.id == "GT-INC-003")
         by_id = {a.id: a for a in alerts}
-        okta_half = {a_id for a_id in benign.alert_ids if by_id[a_id].source == "okta"}
+        okta_half = {a for a in benign.alert_ids if by_id[a].source == "okta"}
         scan_half = set(benign.alert_ids) - okta_half
-        assert okta_half and scan_half
 
         okta_entities: set[str] = set()
         for a_id in okta_half:
@@ -148,32 +156,43 @@ class TestTheBriefsTarget:
         for a_id in scan_half:
             scan_entities |= {e.key for e in extract_entities(by_id[a_id])}
 
-        assert okta_entities.isdisjoint(scan_entities), (
-            "if these now overlap the dataset was fixed - drop the xfail below"
-        )
+        assert okta_entities & scan_entities == {"host:ws-hr-09"}
 
-    def test_the_okta_alerts_carry_no_host(
-        self, alerts: list[Alert], ground_truth: GroundTruth
+    def test_the_link_is_the_scanned_host_not_a_coincidence(
+        self, alerts: list[Alert]
     ) -> None:
-        """The root cause, stated as a test so a fix trips it."""
-        benign = next(i for i in ground_truth.incidents if i.id == "GT-INC-003")
-        by_id = {a.id: a for a in alerts}
-        okta = [by_id[a] for a in benign.alert_ids if by_id[a].source == "okta"]
-        assert okta
-        assert all(a.host is None for a in okta)
+        """The joining edge is the scan hitting the host she signed in from."""
+        from triage.correlate.partition import explain
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "GT-INC-003 is entity-disjoint: its Okta half shares nothing with its "
-            "scan half because the Okta normalizer drops device context. Fix the "
-            "normalizer and regenerate the dataset and this passes - then delete "
-            "this xfail and raise EXPECTED_MULTI_ALERT_INCIDENTS to 3."
-        ),
-    )
-    def test_the_dataset_collapses_into_three_incidents(self, report) -> None:
-        assert report.predicted_multi_alert_count == 3
-        assert report.recall == 1.0
+        by_id = {a.id: a for a in alerts}
+        scan_on_her_host = next(
+            a.id
+            for a in alerts
+            if a.source == "zeek" and a.host == "ws-hr-09"
+        )
+        her_first_signin = min(
+            (a for a in alerts if a.source == "okta" and a.host == "ws-hr-09"),
+            key=lambda a: a.ts,
+        ).id
+        result = partition(alerts)
+        path = explain(result, scan_on_her_host, her_first_signin)
+        assert path
+        assert all(link.entity == "host:ws-hr-09" for link in path)
+        assert by_id[her_first_signin].ts - by_id[scan_on_her_host].ts < timedelta(minutes=1)
+
+    def test_j_rivera_sign_ins_still_have_no_host(self, alerts: list[Alert]) -> None:
+        """The attacker's device is unknown to Okta, and stays unknown.
+
+        Only enrolled devices report a name. Inventing one for a session
+        hijacked from a hostile address would be fabricating evidence.
+        """
+        okta_rivera = [a for a in alerts if a.source == "okta" and a.user == "j.rivera"]
+        assert okta_rivera
+        assert all(a.host is None for a in okta_rivera)
+
+    def test_the_fix_did_not_merge_anything_new(self, report) -> None:
+        assert report.wrongly_merged == []
+        assert report.unclustered_in_truth == 6
 
 
 class TestDeterminismOnTheDataset:
@@ -524,5 +543,5 @@ class TestReplaySpeedDistortsCorrelation:
         alerts = self._replayed(envelopes, 60.0)
         report = evaluate(alerts, ground_truth, partition(alerts))
         assert len(report.wrongly_merged) == 18
-        assert report.precision == pytest.approx(0.9432, abs=5e-4)
+        assert report.precision == pytest.approx(0.9510, abs=5e-4)
         assert report.predicted_multi_alert_count == EXPECTED_MULTI_ALERT_INCIDENTS
