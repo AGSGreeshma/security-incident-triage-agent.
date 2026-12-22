@@ -79,8 +79,32 @@ class TestFieldValidation:
         assert alert.domain is None
 
     def test_hashes_are_lowercased_and_blanks_dropped(self):
-        alert = make_alert(hashes={"SHA256": "ABCDEF", "MD5": "  ", "sha1": "A1B2"})
-        assert alert.hashes == {"sha256": "abcdef", "sha1": "a1b2"}
+        alert = make_alert(hashes={"SHA256": "A" * 64, "MD5": "  ", "sha1": "B" * 40})
+        assert alert.hashes == {"sha256": "a" * 64, "sha1": "b" * 40}
+
+    @pytest.mark.parametrize(
+        "hashes",
+        [
+            {"sha256": "a" * 65},
+            {"sha256": "a" * 63},
+            {"md5": "a" * 40},
+            {"sha1": "z" * 40},
+            {"sha256": "not-a-digest"},
+        ],
+    )
+    def test_malformed_digests_are_rejected(self, hashes):
+        """A bad digest yields an indicator no intel source can look up.
+
+        That reads downstream as "no data" rather than "we never asked", so
+        the alert is quarantined instead.
+        """
+        with pytest.raises(ValidationError):
+            make_alert(hashes=hashes)
+
+    def test_unknown_hash_names_are_passed_through(self):
+        # imphash, ssdeep and friends have no fixed length.
+        alert = make_alert(hashes={"imphash": "ABC123"})
+        assert alert.hashes == {"imphash": "abc123"}
 
     def test_rejects_a_non_technique_string(self):
         with pytest.raises(ValidationError):

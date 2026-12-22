@@ -1,0 +1,20 @@
+{
+  "payload": {
+    "data": {
+      "abuseConfidenceScore": 0,
+      "countryCode": "US",
+      "domain": "example.net",
+      "ipAddress": "8.8.8.8",
+      "ipVersion": 4,
+      "isPublic": true,
+      "isTor": false,
+      "isWhitelisted": true,
+      "isp": "Example Hosting",
+      "lastReportedAt": "2026-03-13T22:11:04+00:00",
+      "numDistinctUsers": 1,
+      "totalReports": 9,
+      "usageType": "Content Delivery Network"
+    }
+  },
+  "status": 200
+}

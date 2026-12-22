@@ -1,0 +1,37 @@
+{
+  "payload": {
+    "response": {
+      "Attribute": [
+        {
+          "Event": {
+            "Tag": [
+              {
+                "id": "1",
+                "name": "misp-galaxy:mitre-attack-pattern=\"Exploit Public-Facing Application - T1190\""
+              },
+              {
+                "id": "2",
+                "name": "tlp:green"
+              }
+            ],
+            "analysis": "2",
+            "date": "2026-03-10",
+            "id": "4412",
+            "info": "Operation Example - intrusion set activity (analyst headline)",
+            "orgc_id": "2",
+            "threat_level_id": "2"
+          },
+          "category": "Network activity",
+          "event_id": "4412",
+          "id": "90125",
+          "object_id": "0",
+          "timestamp": "1773300000",
+          "to_ids": true,
+          "type": "ip-dst",
+          "value": "45.133.1.88"
+        }
+      ]
+    }
+  },
+  "status": 200
+}

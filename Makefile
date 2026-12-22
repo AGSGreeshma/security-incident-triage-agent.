@@ -6,7 +6,8 @@ ifeq ($(OS),)
 PY := .venv/bin/python
 endif
 
-.PHONY: help setup dataset test lint fmt up up-ui down logs ps replay dry-run verify clean
+.PHONY: help setup dataset test lint fmt up up-ui down logs ps replay dry-run verify clean \
+        attack fixtures fixtures-check intel-demo intel-demo-fail intel-server
 
 help:
 	@echo "setup     create .venv and install the package (editable, with dev extras)"
@@ -19,6 +20,11 @@ help:
 	@echo "replay    stream the dataset into Redpanda at 60x"
 	@echo "dry-run   run the local pipeline, send nothing, print stats"
 	@echo "verify    milestone 1 end-to-end check against the live stack"
+	@echo "attack    rebuild the local ATT&CK STIX bundle"
+	@echo "fixtures  record intel fixtures for every dataset indicator"
+	@echo "intel-demo       one lookup in fixture mode"
+	@echo "intel-demo-fail  the same lookup with VirusTotal forced to fail"
+	@echo "intel-server     run the intel MCP server on stdio"
 	@echo "clean     stop the stack and delete its volumes"
 
 setup:
@@ -61,6 +67,24 @@ dry-run:
 
 verify:
 	$(PY) tools/verify_milestone1.py
+
+attack:
+	$(PY) tools/build_attack_bundle.py
+
+fixtures:
+	$(PY) tools/record_fixtures.py
+
+fixtures-check:
+	$(PY) tools/record_fixtures.py --check
+
+intel-demo:
+	$(PY) tools/intel_demo.py 185.220.101.47 --twice
+
+intel-demo-fail:
+	$(PY) tools/intel_demo.py 185.220.101.47 --fail virustotal
+
+intel-server:
+	$(PY) -m triage.intel.server
 
 clean:
 	docker compose down -v

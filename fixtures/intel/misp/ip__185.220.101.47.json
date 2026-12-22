@@ -1,0 +1,41 @@
+{
+  "payload": {
+    "response": {
+      "Attribute": [
+        {
+          "Event": {
+            "Tag": [
+              {
+                "id": "1",
+                "name": "misp-galaxy:mitre-attack-pattern=\"Application Layer Protocol - T1071\""
+              },
+              {
+                "id": "2",
+                "name": "tlp:amber"
+              },
+              {
+                "id": "3",
+                "name": "type:OSINT"
+              }
+            ],
+            "analysis": "2",
+            "date": "2026-03-10",
+            "id": "4412",
+            "info": "Operation Example - intrusion set activity (analyst headline)",
+            "orgc_id": "2",
+            "threat_level_id": "1"
+          },
+          "category": "Network activity",
+          "event_id": "4412",
+          "id": "90125",
+          "object_id": "0",
+          "timestamp": "1773300000",
+          "to_ids": true,
+          "type": "ip-dst",
+          "value": "185.220.101.47"
+        }
+      ]
+    }
+  },
+  "status": 200
+}

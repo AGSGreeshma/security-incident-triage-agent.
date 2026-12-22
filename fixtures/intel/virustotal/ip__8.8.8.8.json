@@ -1,0 +1,26 @@
+{
+  "payload": {
+    "data": {
+      "attributes": {
+        "as_owner": "EXAMPLE-AS",
+        "country": "US",
+        "first_submission_date": 1773300000,
+        "last_analysis_date": 1773480000,
+        "last_analysis_stats": {
+          "harmless": 72,
+          "malicious": 0,
+          "suspicious": 0,
+          "timeout": 0,
+          "undetected": 12
+        },
+        "reputation": 0,
+        "tags": [
+          "dns"
+        ]
+      },
+      "id": "8.8.8.8",
+      "type": "ip_address"
+    }
+  },
+  "status": 200
+}

@@ -1,0 +1,33 @@
+{
+  "payload": {
+    "response": {
+      "Attribute": [
+        {
+          "Event": {
+            "Tag": [
+              {
+                "id": "1",
+                "name": "misp-galaxy:mitre-attack-pattern=\"Web Shell - T1505.003\""
+              }
+            ],
+            "analysis": "2",
+            "date": "2026-03-10",
+            "id": "4412",
+            "info": "Operation Example - intrusion set activity (analyst headline)",
+            "orgc_id": "2",
+            "threat_level_id": "1"
+          },
+          "category": "Payload installation",
+          "event_id": "4412",
+          "id": "90125",
+          "object_id": "0",
+          "timestamp": "1773300000",
+          "to_ids": true,
+          "type": "sha256",
+          "value": "3b1d8e5f7a9c2064b8e1f3a5c7d90b24e6f8a0c2d4b6e8f0a2c4e6d8b0a2c4e6"
+        }
+      ]
+    }
+  },
+  "status": 200
+}

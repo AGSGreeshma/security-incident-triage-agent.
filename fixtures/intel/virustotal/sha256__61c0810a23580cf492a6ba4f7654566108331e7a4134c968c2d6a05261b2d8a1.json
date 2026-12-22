@@ -1,0 +1,34 @@
+{
+  "payload": {
+    "data": {
+      "attributes": {
+        "first_submission_date": 1773300000,
+        "last_analysis_date": 1773480000,
+        "last_analysis_stats": {
+          "harmless": 3,
+          "malicious": 61,
+          "suspicious": 0,
+          "timeout": 0,
+          "undetected": 6
+        },
+        "popular_threat_classification": {
+          "popular_threat_name": [
+            {
+              "count": 30,
+              "value": "hacktool"
+            }
+          ],
+          "suggested_threat_label": "hacktool.mimikatz/credential"
+        },
+        "reputation": -40,
+        "tags": [
+          "hacktool",
+          "credential-stealer"
+        ]
+      },
+      "id": "61c0810a23580cf492a6ba4f7654566108331e7a4134c968c2d6a05261b2d8a1",
+      "type": "file"
+    }
+  },
+  "status": 200
+}

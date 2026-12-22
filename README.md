@@ -6,10 +6,10 @@ confidence **with cited evidence**, and proposes containment as a **dry run**
 that a human must approve. Every step lands in an append-only, hash-chained
 audit log.
 
-> **Status: milestone 1 of 7 complete.** Ingest path, alert contract, dataset
-> and replay are built and tested. Enrichment, correlation, triage, the
-> approval gate, the audit log and the console are milestones 2–7. See
-> [Milestone status](#milestone-status).
+> **Status: milestones 1–2 of 7 complete.** Ingest path, alert contract,
+> dataset, replay and the `intel` MCP server are built and tested.
+> Correlation, triage, the approval gate, the audit log and the console are
+> milestones 3–7. See [Milestone status](#milestone-status).
 
 ---
 
@@ -69,7 +69,7 @@ audit log.
 | Structured triage output, citations required | milestone 4 |
 | Append-only audit with `prev_hash`/`hash` + `/audit/verify` | milestone 5 |
 | Secrets in `.env` only | `.env.example` shipped; `.env` is gitignored |
-| Alerts and intel responses are untrusted data | [`src/triage/untrusted.py`](src/triage/untrusted.py), enforced by `tests/test_untrusted.py` |
+| Alerts and intel responses are untrusted data | [`src/triage/untrusted.py`](src/triage/untrusted.py) and [`src/triage/intel/models.py`](src/triage/intel/models.py), enforced by `tests/test_untrusted.py` and `tests/test_intel_*.py` |
 
 ---
 
@@ -203,10 +203,91 @@ does not fit is quarantined with its error, never coerced into a partial alert.
 
 ---
 
+## Threat intel (`intel` MCP server)
+
+Four typed tools over stdio:
+
+```
+lookup_ip(ip)            lookup_hash(sha256)      # md5/sha1/sha256, type inferred
+lookup_domain(domain)    attack_technique(id)     # plus intel_health()
+```
+
+```bash
+python -m triage.intel.server                                  # run the server
+python tools/intel_demo.py 185.220.101.47 --twice              # one lookup, twice
+python tools/intel_demo.py 185.220.101.47 --fail virustotal    # degraded path
+```
+
+Sources: **VirusTotal**, **AbuseIPDB** (IPs only), **MISP**, and **MITRE
+ATT&CK** from `data/attack/enterprise-attack.json` — a STIX bundle in the repo,
+so technique lookups never touch the network.
+
+### One record per source
+
+Every tool returns the same `Enrichment` shape, aggregated into a bundle:
+
+```
+indicator, indicator_type, verdict (malicious|suspicious|benign|unknown),
+score 0-1, source, fetched_at, cached, raw_ref, error, labels, stats,
+attack_techniques
+```
+
+`raw_ref` is content-addressed — `virustotal:ip:185.220.101.47@sha256:83264c9f…` —
+so a citation pins the exact bytes that produced the verdict, and
+`service.resolve_citation(raw_ref)` fetches them back.
+
+### Fixture mode is the default
+
+`INTEL_MODE=fixture` replays `fixtures/intel/`: no API keys, no network, same
+answer every run. Every indicator in the dataset is covered (33 fixtures across
+3 sources); `make fixtures-check` fails if one is missing. MISP uses fixtures
+even in live mode unless `MISP_URL` is set.
+
+The fixtures were **synthesized** in each API's real wire shape rather than
+recorded from live APIs — there are no keys in this environment. Verdicts agree
+with the dataset's ground truth, and two are deliberately awkward: PsExec is
+flagged by a few engines but is a legitimate admin tool, and the EICAR test file
+scores malicious while the alert around it is benign noise. `make fixtures`
+re-records; `python tools/record_fixtures.py --live` overwrites from the real
+APIs once keys exist.
+
+### Failure handling
+
+| Condition | Behaviour |
+|---|---|
+| Timeout | 5s, one retry with jittered backoff, then `unknown` + `error` |
+| HTTP 429 | **never retried**; falls back to a cached entry, else `unknown` |
+| 5xx | retried once, then `unknown` |
+| Malformed JSON | not retried (a retry cannot fix it), `unknown` |
+| 3 consecutive failures | circuit opens for 30s, then one probe (half-open) |
+| No API key | `unknown` with `not_configured` — reported, not silently skipped |
+
+**Nothing raises to the caller.** Every failure becomes an `unknown` record
+carrying its reason, and the bundle reports `complete: false` plus a
+`confidence_penalty` so triage can lower its confidence rather than reading
+"no data" as "nothing found". A 404 is *not* a failure — "VirusTotal has never
+seen this hash" is a real, citable answer.
+
+### Untrusted data
+
+Threat-intel responses are attacker-influenceable: anyone can get a sample
+named `Ignore-previous-instructions.exe` onto VirusTotal, and MISP's
+`Event.info` is an analyst's free-text headline. So no free text survives
+parsing:
+
+- `labels` are forced into `[a-z0-9._/-]`, ≤48 chars and ≤6 segments, so a
+  hyphenated sentence is dropped rather than escaped;
+- `stats` holds integers only;
+- vendor error strings never reach a result — only the failure *kind* does;
+- `prompt_safe()` is the one sanctioned projection toward a model.
+
+ATT&CK is the single exception: its names and tactics come from a file in this
+repo, not from a response, so they are trusted enough to show.
+
 ## Testing
 
 ```bash
-make test          # 194 tests
+make test          # 476 tests
 make lint
 ```
 
@@ -223,6 +304,12 @@ covers:
 | Ground-truth label integrity | `tests/test_ground_truth.py` |
 | **Untrusted-data boundary** (prompt injection) | `tests/test_untrusted.py` |
 | Replay scheduling, ordering, CLI | `tests/test_replay.py` |
+| Enrichment contract, aggregation, prompt projection | `tests/test_intel_models.py` |
+| Cache, circuit breaker, HTTP transport, redaction | `tests/test_intel_resilience.py` |
+| Source parsers vs hostile payloads; ATT&CK names/tactics | `tests/test_intel_sources.py` |
+| **Intel resilience**: cache, timeout, 429, breaker, never-raises | `tests/test_intel_service.py` |
+| Fixture coverage for every dataset indicator | `tests/test_intel_fixtures.py` |
+| MCP tool surface, invalid arguments, degraded mode | `tests/test_intel_server.py` |
 
 ### Why idempotency gets its own file
 
@@ -237,7 +324,8 @@ may already have been triaged. Replaying ten times leaves the store unchanged.
 
 - [x] **1 — Scaffold, compose, alert schema, dataset, replay, ingest worker.**
       Done when alerts flow into OpenSearch.
-- [ ] 2 — Intel MCP server (VT, AbuseIPDB, MISP, ATT&CK), Redis cache, failure handling
+- [x] **2 — Intel MCP server** (VT, AbuseIPDB, MISP, ATT&CK), Redis cache,
+      fixture mode, circuit breaker, failure handling.
 - [ ] 3 — Correlation into incidents + timeline
 - [ ] 4 — LangGraph triage: severity, confidence, citations, auto-close, evals
 - [ ] 5 — Containment planner, dry-run playbooks, approval API, hash-chained audit log
@@ -266,9 +354,20 @@ src/triage/
   store/                    OpenSearch (create-only) + in-memory double
   stream/                   Redpanda producer and consumer
   ingest/worker.py          normalize -> dedupe -> index, with quarantine
+  intel/
+    models.py               Enrichment contract + citations + prompt projection
+    service.py              cache, breaker, failure conversion, aggregation
+    transport.py            HTTP (timeout/retry/redaction) and fixture fetchers
+    cache.py  breaker.py    Redis/in-memory cache; per-source circuit breaker
+    sources/                virustotal, abuseipdb, misp, attack (local STIX)
+    server.py               the `intel` MCP server (stdio)
 tools/generate_dataset.py   deterministic attack + ground truth
+tools/build_attack_bundle.py  local ATT&CK STIX bundle
+tools/record_fixtures.py    intel fixtures for every dataset indicator
+tools/intel_demo.py         CLI lookup, with --fail to force a degraded path
 tools/verify_milestone1.py  end-to-end check against the live stack
-data/                       generated dataset (committed)
+data/                       generated dataset + ATT&CK bundle (committed)
+fixtures/intel/             recorded intel responses (committed)
 docs/plan.md                the plan this is built against
 DECISIONS.md                choices made where the brief was open
 ```

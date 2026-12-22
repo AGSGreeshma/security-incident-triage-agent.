@@ -29,6 +29,26 @@ class Settings(BaseSettings):
     # Cache (milestone 2)
     redis_url: str = "redis://localhost:6379/0"
 
+    # Threat intel (milestone 2).
+    # Default mode is "fixture": no keys, no network, deterministic demo.
+    intel_mode: str = "fixture"
+    intel_fixture_root: str = "fixtures/intel"
+    intel_cache_enabled: bool = True
+    intel_cache_ttl_seconds: int = 24 * 60 * 60
+    intel_timeout_seconds: float = 5.0
+    intel_retries: int = 1
+    intel_breaker_threshold: int = 3
+    intel_breaker_recovery_s: float = 30.0
+    #: plan.md section 6.1 also wants a cache fallback on timeout; the
+    #: milestone brief specifies it for 429 only. See DECISIONS D15.
+    intel_stale_on_timeout: bool = False
+
+    virustotal_api_key: str = ""
+    abuseipdb_api_key: str = ""
+    misp_url: str = ""
+    misp_api_key: str = ""
+    attack_stix_path: str = "data/attack/enterprise-attack.json"
+
     # AI gateway - the ONLY way the app reaches a model (milestone 4)
     litellm_base_url: str = "http://localhost:4000"
     litellm_master_key: str = ""

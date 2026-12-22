@@ -1,0 +1,22 @@
+{
+  "payload": {
+    "data": {
+      "attributes": {
+        "first_submission_date": 1773300000,
+        "last_analysis_date": 1773480000,
+        "last_analysis_stats": {
+          "harmless": 66,
+          "malicious": 0,
+          "suspicious": 0,
+          "timeout": 0,
+          "undetected": 12
+        },
+        "reputation": 0,
+        "tags": []
+      },
+      "id": "legacy-vendor.example",
+      "type": "domain"
+    }
+  },
+  "status": 200
+}

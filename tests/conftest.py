@@ -72,7 +72,7 @@ def sysmon_event() -> dict[str, Any]:
         "CommandLine": "powershell.exe -nop -w hidden -enc SQBFAFgA",
         "DestinationIp": "185.220.101.47",
         "DestinationHostname": "cdn-sync-update.net",
-        "Hashes": "SHA256=9f2a1c4e7b8d3056a1f4c9e2b7d80356419f2a1c4e7b8d3056a1f4c9e2b7d8035,"
+        "Hashes": "SHA256=9f2a1c4e7b8d3056a1f4c9e2b7d80356419f2a1c4e7b8d3056a1f4c9e2b7d803,"
         "MD5=d41d8cd98f00b204e9800998ecf8427e",
         "Techniques": ["T1566.001", "T1059.001"],
     }

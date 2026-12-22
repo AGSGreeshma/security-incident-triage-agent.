@@ -1,0 +1,20 @@
+{
+  "payload": {
+    "data": {
+      "abuseConfidenceScore": 100,
+      "countryCode": "RU",
+      "domain": "example.net",
+      "ipAddress": "185.220.101.47",
+      "ipVersion": 4,
+      "isPublic": true,
+      "isTor": false,
+      "isWhitelisted": false,
+      "isp": "Example Hosting",
+      "lastReportedAt": "2026-03-13T22:11:04+00:00",
+      "numDistinctUsers": 120,
+      "totalReports": 842,
+      "usageType": "Data Center/Web Hosting/Transit"
+    }
+  },
+  "status": 200
+}

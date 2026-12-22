@@ -28,6 +28,7 @@ _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 TECHNIQUE_RE = re.compile(r"^T\d{4}(\.\d{3})?$")
 
 _HASH_LENGTHS = {32: "md5", 40: "sha1", 64: "sha256"}
+_HASH_LENGTHS_BY_NAME = {name: length for length, name in _HASH_LENGTHS.items()}
 
 
 class Severity(StrEnum):
@@ -165,7 +166,20 @@ class Alert(BaseModel):
             digest = str(raw_digest).strip().lower()
             if not digest:
                 continue
-            out[str(key).strip().lower()] = digest
+            name = str(key).strip().lower()
+            # A digest under a known name must be the right length and hex.
+            # Letting a malformed one through produces an indicator that no
+            # intel source can look up, which then reads as "no data" rather
+            # than "we never asked" - so reject it and quarantine the alert.
+            expected = _HASH_LENGTHS_BY_NAME.get(name)
+            if expected is not None:
+                if len(digest) != expected:
+                    raise ValueError(
+                        f"{name} digest must be {expected} hex chars, got {len(digest)}"
+                    )
+                if not re.fullmatch(r"[0-9a-f]+", digest):
+                    raise ValueError(f"{name} digest is not hexadecimal: {digest!r}")
+            out[name] = digest
         return out
 
     @field_validator("mitre_techniques")

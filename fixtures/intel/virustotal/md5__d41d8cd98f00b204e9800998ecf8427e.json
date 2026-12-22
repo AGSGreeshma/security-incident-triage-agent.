@@ -1,0 +1,24 @@
+{
+  "payload": {
+    "data": {
+      "attributes": {
+        "first_submission_date": 1773300000,
+        "last_analysis_date": 1773480000,
+        "last_analysis_stats": {
+          "harmless": 58,
+          "malicious": 0,
+          "suspicious": 0,
+          "timeout": 0,
+          "undetected": 12
+        },
+        "reputation": 0,
+        "tags": [
+          "empty-file"
+        ]
+      },
+      "id": "d41d8cd98f00b204e9800998ecf8427e",
+      "type": "file"
+    }
+  },
+  "status": 200
+}

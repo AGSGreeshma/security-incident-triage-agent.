@@ -1,0 +1,20 @@
+{
+  "payload": {
+    "data": {
+      "abuseConfidenceScore": 92,
+      "countryCode": "NL",
+      "domain": "example.net",
+      "ipAddress": "45.133.1.88",
+      "ipVersion": 4,
+      "isPublic": true,
+      "isTor": false,
+      "isWhitelisted": false,
+      "isp": "Example Hosting",
+      "lastReportedAt": "2026-03-13T22:11:04+00:00",
+      "numDistinctUsers": 44,
+      "totalReports": 311,
+      "usageType": "Data Center/Web Hosting/Transit"
+    }
+  },
+  "status": 200
+}

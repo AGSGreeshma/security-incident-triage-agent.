@@ -1,0 +1,25 @@
+{
+  "payload": {
+    "data": {
+      "attributes": {
+        "first_submission_date": 1773300000,
+        "last_analysis_date": 1773480000,
+        "last_analysis_stats": {
+          "harmless": 41,
+          "malicious": 19,
+          "suspicious": 4,
+          "timeout": 0,
+          "undetected": 12
+        },
+        "reputation": -40,
+        "tags": [
+          "malware",
+          "newly-registered"
+        ]
+      },
+      "id": "cdn-sync-update.net",
+      "type": "domain"
+    }
+  },
+  "status": 200
+}

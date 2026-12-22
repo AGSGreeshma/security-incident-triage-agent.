@@ -1,0 +1,33 @@
+{
+  "payload": {
+    "response": {
+      "Attribute": [
+        {
+          "Event": {
+            "Tag": [
+              {
+                "id": "1",
+                "name": "misp-galaxy:mitre-attack-pattern=\"LSASS Memory - T1003.001\""
+              }
+            ],
+            "analysis": "2",
+            "date": "2026-03-10",
+            "id": "4412",
+            "info": "Operation Example - intrusion set activity (analyst headline)",
+            "orgc_id": "2",
+            "threat_level_id": "1"
+          },
+          "category": "Payload delivery",
+          "event_id": "4412",
+          "id": "90125",
+          "object_id": "0",
+          "timestamp": "1773300000",
+          "to_ids": true,
+          "type": "sha256",
+          "value": "61c0810a23580cf492a6ba4f7654566108331e7a4134c968c2d6a05261b2d8a1"
+        }
+      ]
+    }
+  },
+  "status": 200
+}

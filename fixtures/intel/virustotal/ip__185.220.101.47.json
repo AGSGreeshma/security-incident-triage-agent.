@@ -1,0 +1,27 @@
+{
+  "payload": {
+    "data": {
+      "attributes": {
+        "as_owner": "EXAMPLE-AS",
+        "country": "RU",
+        "first_submission_date": 1773300000,
+        "last_analysis_date": 1773480000,
+        "last_analysis_stats": {
+          "harmless": 38,
+          "malicious": 24,
+          "suspicious": 3,
+          "timeout": 0,
+          "undetected": 12
+        },
+        "reputation": -40,
+        "tags": [
+          "malware",
+          "c2"
+        ]
+      },
+      "id": "185.220.101.47",
+      "type": "ip_address"
+    }
+  },
+  "status": 200
+}

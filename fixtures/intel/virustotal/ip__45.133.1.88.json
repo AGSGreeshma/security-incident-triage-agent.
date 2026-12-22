@@ -1,0 +1,27 @@
+{
+  "payload": {
+    "data": {
+      "attributes": {
+        "as_owner": "EXAMPLE-AS",
+        "country": "NL",
+        "first_submission_date": 1773300000,
+        "last_analysis_date": 1773480000,
+        "last_analysis_stats": {
+          "harmless": 44,
+          "malicious": 14,
+          "suspicious": 5,
+          "timeout": 0,
+          "undetected": 12
+        },
+        "reputation": -40,
+        "tags": [
+          "scanner",
+          "exploit"
+        ]
+      },
+      "id": "45.133.1.88",
+      "type": "ip_address"
+    }
+  },
+  "status": 200
+}

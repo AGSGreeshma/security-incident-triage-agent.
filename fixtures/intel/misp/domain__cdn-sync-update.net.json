@@ -1,0 +1,37 @@
+{
+  "payload": {
+    "response": {
+      "Attribute": [
+        {
+          "Event": {
+            "Tag": [
+              {
+                "id": "1",
+                "name": "misp-galaxy:mitre-attack-pattern=\"Ingress Tool Transfer - T1105\""
+              },
+              {
+                "id": "2",
+                "name": "tlp:amber"
+              }
+            ],
+            "analysis": "2",
+            "date": "2026-03-10",
+            "id": "4412",
+            "info": "Operation Example - intrusion set activity (analyst headline)",
+            "orgc_id": "2",
+            "threat_level_id": "1"
+          },
+          "category": "Network activity",
+          "event_id": "4412",
+          "id": "90125",
+          "object_id": "0",
+          "timestamp": "1773300000",
+          "to_ids": true,
+          "type": "domain",
+          "value": "cdn-sync-update.net"
+        }
+      ]
+    }
+  },
+  "status": 200
+}
